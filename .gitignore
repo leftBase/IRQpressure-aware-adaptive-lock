@@ -1,0 +1,21 @@
+# Binaries & build artifacts
+bench
+udp_burst_sender
+udp_sink
+*.o
+*.bpf.o
+build/
+
+# Experiment outputs
+results/
+*.csv
+*.png
+*.pdf
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# 개인용
+docs/
