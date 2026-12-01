@@ -22,7 +22,7 @@
 ## 시작 전 꼭 기억해야 할 3가지 원칙
 
 1. **왜 6 vCPU가 필수인가요?**
-   - 이 실험은 코어별로 역할이 엄격하게 분리되어 있습니다([spec.md](./spec.md) §2).
+   - 이 실험은 코어별로 역할이 엄격하게 분리되어 있습니다([spec.md](../spec.md) §2).
    - **CPU 0**: Lock Worker `L0` + 간섭 폭격 대상 (`SCHED_FIFO 99` 또는 `NET_RX_SOFTIRQ`)
    - **CPU 1~3**: Lock Worker `L1~L3` (`SCHED_FIFO 10`) + Background Worker `B1~B3` (`SCHED_IDLE 0`)
    - **CPU 4**: Main 스레드 + Control Plane (`SCHED_OTHER`) — **VM이 얼지 않게 지켜주는 안전 코어**

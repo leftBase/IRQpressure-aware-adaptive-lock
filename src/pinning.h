@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 
+
+// 스레드를 cpu 0~5에 고정하고 `SCHE_FIFO`, `SHED_IDLE`을 L, B 워커에 설정
+// cpu 4, 5에 fifo 우선순위가 배치되면 즉시 거부한다(VM Freeze Guard)
 namespace exp_util {
 
 inline pid_t get_linux_tid() {

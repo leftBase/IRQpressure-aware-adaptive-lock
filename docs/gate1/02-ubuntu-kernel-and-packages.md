@@ -6,21 +6,28 @@
 
 ---
 
-## 1. 시스템 업데이트 및 필수 패키지 설치 (20 GB VM 경량 런타임 기준)
+## 1. 패키지 목록 갱신 및 필수 패키지 설치 (20 GB VM 경량 런타임 + Python 내부 실행 기준)
 
-> **크로스컴파일 + 주입 방식의 장점**:  
-> VM 디스크가 20 GB이므로, 무거운 컴파일러(`clang`/`llvm`, `g++`)나 그래프 라이브러리(`matplotlib`)는 호스트(WSL2/Windows)에 두고, **VM에는 실험 실행에 꼭 필요한 경량 런타임 패키지만** 설치합니다!  
-> *(Gate 3 그래프도 결과 CSV만 Windows로 `scp`해서 그리면 VM이 아주 가볍게 유지됩니다.)*
+> **크로스컴파일 + 주입 + VM 내부 Python 실행 조합**:  
+> - 무거운 C/eBPF 컴파일러(`clang`/`llvm`, `g++`)는 호스트(WSL2)에 두고 VM에는 **런타임 + Python 분석 패키지**만 설치합니다!  
+> - **주의: `sudo apt upgrade`는 절대 치지 마세요!** (Ubuntu Desktop이라 GUI 패키지 수백 개가 쏟아져 나옵니다. 아래처럼 `sudo apt update`로 목록만 갱신하고 필요한 패키지만 콕 집어 설치하면 가볍게 끝납니다.)
+
+> *사용자 메모: `아니 이것만 쳐도 열심히 존나 많이 받잖아`*
+>
+> **[선생님 답변]**
+> 죄송합니다! 아까 `01`번에서 스킵하라고 해놓고 `02`번 코드블록에 `&& sudo apt upgrade -y`가 그대로 남아 있었네요! 지금 바로 제거했습니다. 이미 받으셨다면 손해는 전혀 없고(어차피 한 번 받으면 끝), 앞으로는 `sudo apt update`만 치시면 됩니다!
 
 ```bash
-sudo apt update && sudo apt upgrade -y
+sudo apt update
 ```
-아니 이것만 쳐도 열심히 존나 많이 받잖아 
 
-### 1-1. VM 경량 런타임 필수 패키지 (권장 — 크로스컴파일/주입 방식)
+### 1-1. VM 필수 패키지 (런타임 + Gate 3 우분투 내부 Python 스윕/그래프용)
 ```bash
 sudo apt install -y \
     python3 \
+    python3-numpy \
+    python3-pandas \
+    python3-matplotlib \
     iproute2 \
     ethtool \
     net-tools \
@@ -31,19 +38,16 @@ sudo apt install -y \
     sysstat
 ```
 
-- `python3`: `verify_gate1.sh` 자동 검증 채점기 실행용
+- `python3`, `python3-numpy`, `python3-pandas`, `python3-matplotlib`: Gate 1 검증 + Gate 3 `run_sweeps.py`/`plot_results.py`를 **우분투 내부에서 바로 실행**하기 위한 패키지
 - `iproute2`, `ethtool`: Gate 2 `veth` / `netns` / RPS 설정용
 - `libbpf1`: Gate 2에서 크로스컴파일된 `bench`가 런타임에 링크할 `libbpf` 공유 라이브러리
 - `linux-tools-$(uname -r)`: Gate 2 eBPF 점검용 `bpftool`
 
-> *(참고: 만약 나중에 호스트에서 크로스컴파일 대신 `scp`로 소스만 밀어넣고 VM에서 직접 `make`를 돌리고 싶다면, 그때 `sudo apt install -y build-essential`만 약 200 MB 추가 설치하면 됩니다. 지금 당장 `clang`/`llvm`까지 깔 필요는 없습니다!)*
-
-> **참고 (커널 업데이트로 재부팅이 필요한 경우)**  
-> 만약 `apt upgrade` 중 커널 버전이 올라가서 `linux-tools-$(uname -r)`를 못 찾는다는 메시지가 나오면, **한 번 재부팅(`sudo reboot`)** 한 뒤 다시 위 `apt install` 명령어를 실행하세요.
+> *(참고: 만약 나중에 호스트에서 크로스컴파일 대신 `scp`로 소스만 밀어넣고 VM에서 직접 `make`를 돌리고 싶다면, 그때 `sudo apt install -y build-essential`만 약 200 MB 추가 설치하면 됩니다.)*
 
 ### 설치 확인
 ```bash
-python3 --version
+python3 -c "import numpy, pandas, matplotlib; print('Python stack OK')"
 bpftool --version
 ldconfig -p | grep libbpf
 ```
@@ -66,7 +70,7 @@ sudo apt install -y open-vm-tools
 이 부분을 정확히 이해하고 넘어가야 합니다.
 
 ### 왜 이게 문제가 되나요?
-우리 실험의 핵심 설계를 복습해 봅시다([spec.md](./spec.md) §2):
+우리 실험의 핵심 설계를 복습해 봅시다([spec.md](../spec.md) §2):
 - CPU 1~3에는 Lock Worker `L1~L3`가 **`SCHED_FIFO` 우선순위 10**으로, Background Worker `B1~B3`가 **`SCHED_IDLE` 우선순위 0**으로 같이 배치됩니다.
 - `ttas`(순수 스핀락) 테스트에서는 `L1~L3`가 락을 기다릴 때 **잠들지 않고 100% CPU를 스핀**하기 때문에, 이론적으로 `B1~B3`는 CPU를 **0%에 가깝게 기아(starve)** 당해야 합니다.
 - **그런데 리눅스 커널 기본 설정에는 `RT Throttling`이라는 안전장치가 켜져 있습니다!**
@@ -119,10 +123,28 @@ systemctl status irqbalance --no-pager 2>&1 | head -n 5
 ```
 (`inactive (dead)` 또는 `could not be found`면 정상입니다.)
 
-### 4-2. 자동 업데이트 타이머 일시 중지 (실험 중 CPU 스파이크 방지)
+### 4-2. 자동 업데이트 타이머 중지 & "업데이트 하세요" 팝업/알림 영구 차단
 ```bash
 sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades 2>/dev/null || true
 sudo systemctl disable apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+```
+> **참고**: 위 명령어는 **아무 출력 없이 조용히 프롬프트로 돌아오는 것이 100% 정상**입니다! (확인하려면 `systemctl is-active apt-daily.timer apt-daily-upgrade.timer` → `inactive` 확인)
+
+**Ubuntu Desktop에서 "업데이트 하세요(Software Updater)" 팝업과 SSH 로그인 업데이트 문구까지 완전히 끄기:**
+```bash
+# 1) APT 백그라운드 자동 체크 자체를 0으로 차단
+sudo tee /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Unattended-Upgrade "0";
+APT::Periodic::Download-Upgradeable-Packages "0";
+EOF
+
+# 2) SSH 로그인할 때마다 뜨는 "N updates can be applied..." 문구 끄기
+sudo chmod -x /etc/update-motd.d/90-updates-available /etc/update-motd.d/91-release-upgrade 2>/dev/null || true
+
+# 3) GUI "Software Updater" 팝업 비활성화 (clyde 일반 계정에서 실행)
+gsettings set com.ubuntu.update-notifier no-show-notifications true 2>/dev/null || true
+gsettings set com.ubuntu.update-notifier regular-auto-launch-interval 3650 2>/dev/null || true
 ```
 
 ---
@@ -144,7 +166,7 @@ sudo chrt -i 0 echo "SCHED_IDLE 0 OK"
 
 ## 6. Gate 2(eBPF & veth) 커널 기능 사전 점검 (미리 확인!)
 
-아직 Gate 2 코드는 작성 전이지만, 지금 만든 VM 커널이 Gate 2 요구사항([spec.md](./spec.md) §0.5, §4, §5)을 100% 지원하는지 지금 확인해 두어야 안심할 수 있습니다.
+아직 Gate 2 코드는 작성 전이지만, 지금 만든 VM 커널이 Gate 2 요구사항([spec.md](../spec.md) §0.5, §4, §5)을 100% 지원하는지 지금 확인해 두어야 안심할 수 있습니다.
 
 ### 6-1. 커널 BTF 존재 확인
 ```bash
