@@ -4,6 +4,12 @@ irq_handler_entry/exit은 hw irq
  
  __do_softirq
 
+
+① SampleRing을 every iteration (1/1), 128 slots로 고치고, ② run_sweeps.py의 기본 측정 길이를 --duration 5 (+ 0.5s warmup, Exp 2/3 cs=20 중복 제거)로 잡아두면 반응성과 전체 실험 시간(약 50~55분) 두 마리 토끼가 다 잡힙니다.
+
+파이썬 그냥 우분투내에서 돌려도 될거같아
+
+===
   • (보너스 꿀팁) 지금 VM이 Ubuntu Desktop이므로, 실제 실험 돌릴 때 SSH에서 아래 한 줄 치면 GUI 화면이 꺼져서 Ubuntu Server처럼 노이즈가 확 줄어듭니다(재부팅하면 다시 GUI 뜸):                           
     sudo systemctl stop gdm3                                                                                                                                                                              
                             3. sudo 귀찮을 때: 처음부터 관리자(root)로 바로 들어가기                                                                                                                                                
