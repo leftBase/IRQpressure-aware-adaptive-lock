@@ -14,6 +14,10 @@
 #include <cstring>
 #include <vector>
 
+// `CLOCK_MONOTONIC` vs `CLOCK_THREAD_CPUTIME_ID` + 고정 반복 캘리브레이션 + `SampleRing`(128칸, 1/1 매 반복 기록)
+
+//선점돼도 `cpu_hold_ns`는 고정, `wall_hold_ns`만 팽창 (v4 반응성 10배 개선)
+
 namespace exp_util {
 
 inline uint64_t now_ns(clockid_t clk) {
@@ -143,10 +147,11 @@ inline double calibrate_iters_per_us() {
     return median_rate;
 }
 
-// Per-CPU lock-free SPSC circular buffer for wall_hold_ns samples (SPEC 3.2 & 6.1).
-// Producer: Lock Worker on CPU c (every 16th iteration). Consumer: Control Plane on CPU 4 (Gate 2).
+// Per-CPU lock-free SPSC circular buffer for wall_hold_ns samples (SPEC v4 §3.3 & §6).
+// Producer: Lock Worker on CPU c on EVERY iteration (1/1 sampling, 128 slots -> 13-43 ms refresh).
+// Consumer: Control Plane on CPU 4 (Gate 2).
 struct alignas(64) SampleRing {
-    static constexpr size_t kCapacity = 256;
+    static constexpr size_t kCapacity = 128;
     static constexpr size_t kMask = kCapacity - 1;
 
     std::atomic<uint64_t> write_idx{0};

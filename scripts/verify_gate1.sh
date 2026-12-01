@@ -5,6 +5,7 @@ set -euo pipefail
 # Usage:
 #   sudo bash scripts/verify_gate1.sh              # clean build + verify
 #   sudo bash scripts/verify_gate1.sh --skip-build # use pre-built injected ./bench binary
+# `--skip-build` 옵션으로 주입된 `bench`를 지우지 않고 바로 검증 가능! 
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 for arg in "$@"; do
@@ -45,26 +46,27 @@ echo "=== [2/4] Running --calibrate-cpark ==="
 ./bench --calibrate-cpark
 
 echo ""
-echo "=== [3/4] Running Gate 1 verification matrix (Mode none & Mode A fifo99) ==="
+echo "=== [3/4] Running Gate 1 verification matrix (Mode none & Mode A fifo99, warmup=500ms) ==="
+WARMUP_MS=500
 DUR=3
 CS_US=20
 NON_CS_US=20
 PERIOD_US=1000
 
 # Zero-interference baseline (burst=0) at short CS (5us) & standard CS (20us)
-./bench --lock ttas     --cs_us 5        --non_cs_us ${NON_CS_US} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag ttas_none_cs5
-./bench --lock mutex    --cs_us 5        --non_cs_us ${NON_CS_US} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag mutex_none_cs5
-./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag ttas_none
-./bench --lock mutex    --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag mutex_none
-./bench --lock adaptive --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag adaptive_none
+./bench --lock ttas     --cs_us 5        --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag ttas_none_cs5
+./bench --lock mutex    --cs_us 5        --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag mutex_none_cs5
+./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag ttas_none
+./bench --lock mutex    --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag mutex_none
+./bench --lock adaptive --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode none --out_dir "${OUT_DIR}" --tag adaptive_none
 
 # Mode A (SCHED_FIFO 99) burst=200us (20% CPU 0 preemption)
-./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag ttas_fifo200
-./bench --lock mutex    --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag mutex_fifo200
-./bench --lock adaptive --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag adaptive_fifo200
+./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag ttas_fifo200
+./bench --lock mutex    --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag mutex_fifo200
+./bench --lock adaptive --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 200 --out_dir "${OUT_DIR}" --tag adaptive_fifo200
 
 # Mode A (SCHED_FIFO 99) burst=400us (40% CPU 0 preemption) to verify stolen_ns & wall_hold scaling
-./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 400 --out_dir "${OUT_DIR}" --tag ttas_fifo400
+./bench --lock ttas     --cs_us ${CS_US} --non_cs_us ${NON_CS_US} --warmup_ms ${WARMUP_MS} --duration ${DUR} --mode fifo99 --fifo_period_us ${PERIOD_US} --fifo_burst_us 400 --out_dir "${OUT_DIR}" --tag ttas_fifo400
 
 echo ""
 echo "=== [4/4] Verifying Gate 1 Pass Criteria ==="
