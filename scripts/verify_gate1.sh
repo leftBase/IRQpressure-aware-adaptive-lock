@@ -2,10 +2,23 @@
 set -euo pipefail
 
 # Automated Gate 1 (Phase 1) Verification Script for Ubuntu 24.04 VM (6 vCPUs)
-# Usage: sudo bash scripts/verify_gate1.sh
+# Usage:
+#   sudo bash scripts/verify_gate1.sh              # clean build + verify
+#   sudo bash scripts/verify_gate1.sh --skip-build # use pre-built injected ./bench binary
+
+SKIP_BUILD="${SKIP_BUILD:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --skip-build) SKIP_BUILD=1 ;;
+        *)
+            echo "ERROR: Unknown argument '$arg' (supported: --skip-build)"
+            exit 1
+            ;;
+    esac
+done
 
 if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: Please run as root (sudo bash scripts/verify_gate1.sh) for SCHED_FIFO / SCHED_IDLE."
+    echo "ERROR: Please run as root (sudo bash scripts/verify_gate1.sh [--skip-build]) for SCHED_FIFO / SCHED_IDLE."
     exit 1
 fi
 
@@ -16,8 +29,16 @@ OUT_DIR="results/gate1"
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
-echo "=== [1/4] Building Gate 1 binary ==="
-make clean && make gate1
+if [[ "${SKIP_BUILD}" -eq 1 ]]; then
+    echo "=== [1/4] Skipping build (--skip-build); verifying injected ./bench ==="
+    if [[ ! -x ./bench ]]; then
+        echo "ERROR: ./bench not found or not executable in ${ROOT_DIR}"
+        exit 1
+    fi
+else
+    echo "=== [1/4] Building Gate 1 binary ==="
+    make clean && make gate1
+fi
 
 echo ""
 echo "=== [2/4] Running --calibrate-cpark ==="

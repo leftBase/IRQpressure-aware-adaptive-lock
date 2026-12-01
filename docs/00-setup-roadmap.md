@@ -11,10 +11,10 @@
 
 | 단계 | 문서 | 핵심 목표 | 예상 소요 |
 | :---: | :--- | :--- | :---: |
-| **1단계** | [01-host-and-vm-creation.md](./01-host-and-vm-creation.md) | Windows 호스트 점검 + Ubuntu 24.04 VM(6 vCPU) 생성 및 OS 설치 | 20~30분 |
-| **2단계** | [02-ubuntu-kernel-and-packages.md](./02-ubuntu-kernel-and-packages.md) | 필수 패키지 설치, **RT Throttling 해제**, 노이즈 차단, Gate 2 eBPF 사전 점검, **스냅샷 생성** | 15분 |
-| **3단계** | [03-repo-setup-and-build.md](./03-repo-setup-and-build.md) | 저장소 클론(CRLF 함정 회피), 코드 구조 이해, `make gate1` 빌드 | 5~10분 |
-| **4단계** | [04-gate1-trial-run-and-reading-results.md](./04-gate1-trial-run-and-reading-results.md) | `$C_{\mathrm{park}}$` 실측, 수동 단일 실행 결과 해석, `verify_gate1.sh` 자동 검증 통과 | 10분 |
+| **1단계** | [01-host-and-vm-creation.md](./01-host-and-vm-creation.md) | 호스트(Ryzen 9600X / 16GB) 맞춤 점검 + VMware 25H2(6 vCPU, 4GB RAM, 20GB) 설정 & SSH 연결 | 10~15분 |
+| **2단계** | [02-ubuntu-kernel-and-packages.md](./02-ubuntu-kernel-and-packages.md) | 20GB VM 경량 런타임 패키지 설치, **RT Throttling 해제**, 노이즈 차단, Gate 2 eBPF 사전 점검, **스냅샷 생성** | 10분 |
+| **3단계** | [03-repo-setup-and-build.md](./03-repo-setup-and-build.md) | `git clone` 없이 호스트(WSL2) 크로스컴파일 → `scp`로 `bench` 바이너리 VM 주입 | 5분 |
+| **4단계** | [04-gate1-trial-run-and-reading-results.md](./04-gate1-trial-run-and-reading-results.md) | `$C_{\mathrm{park}}$` 실측, 수동 단일 실행 결과 해석, `verify_gate1.sh --skip-build` 자동 검증 통과 | 10분 |
 | **5단계** | [05-troubleshooting-and-gate2-prep.md](./05-troubleshooting-and-gate2-prep.md) | 실패/에러별 즉시 해결 가이드 + Gate 2 진입을 위해 추출할 4가지 정보 수집 | 5분 |
 
 ---

@@ -97,12 +97,14 @@ sudo ./bench --lock mutex --cs_us 20 --non_cs_us 20 --duration 3 \
 
 맛보기 실행의 의미가 이해되었다면, 이제 전체 Gate 1 통과 기준을 자동으로 검증합니다! (약 35~45초 소요)
 
-```bash
-sudo bash scripts/verify_gate1.sh
-```
+- **크로스컴파일로 `./bench`만 VM에 주입한 경우 (권장):**
+  ```bash
+  sudo bash scripts/verify_gate1.sh --skip-build
+  ```
+- *(VM 안에 `Makefile`과 `src/`를 넣고 직접 빌드까지 같이 돌릴 경우에만 `sudo bash scripts/verify_gate1.sh`)*
 
 ### 이 스크립트가 자동으로 수행하는 4단계
-1. `[1/4]` `make clean && make gate1` 클린 빌드
+1. `[1/4]` `--skip-build` 시 주입된 `./bench` 실행 가능 여부 확인 (기본 모드에서는 `make clean && make gate1`)
 2. `[2/4]` `./bench --calibrate-cpark` 실행
 3. `[3/4]` 총 9개 시나리오 실행 (각 3초):
    - 간섭 없음(`none`): `ttas(cs=5)`, `mutex(cs=5)`, `ttas(cs=20)`, `mutex(cs=20)`, `adaptive(cs=20)`

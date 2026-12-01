@@ -6,53 +6,48 @@
 
 ---
 
-## 1. 시스템 업데이트 및 필수 패키지 일괄 설치
+## 1. 시스템 업데이트 및 필수 패키지 설치 (20 GB VM 경량 런타임 기준)
 
-Gate 1(C++17 벤치마크)뿐만 아니라, 앞으로 진행할 Gate 2(eBPF + `veth` UDP 생성기)와 Gate 3(Python 분석/시각화)에 필요한 도구까지 지금 한 번에 설치하고 호환성을 검증합니다.  
-*(지금 확인해 두어야 나중에 Gate 2에서 VM을 다시 세팅하는 불상사를 막을 수 있습니다.)*
+> **크로스컴파일 + 주입 방식의 장점**:  
+> VM 디스크가 20 GB이므로, 무거운 컴파일러(`clang`/`llvm`, `g++`)나 그래프 라이브러리(`matplotlib`)는 호스트(WSL2/Windows)에 두고, **VM에는 실험 실행에 꼭 필요한 경량 런타임 패키지만** 설치합니다!  
+> *(Gate 3 그래프도 결과 CSV만 Windows로 `scp`해서 그리면 VM이 아주 가볍게 유지됩니다.)*
 
 ```bash
 sudo apt update && sudo apt upgrade -y
 ```
+아니 이것만 쳐도 열심히 존나 많이 받잖아 
 
-패키지 설치 명령어를 그대로 실행하세요:
-
+### 1-1. VM 경량 런타임 필수 패키지 (권장 — 크로스컴파일/주입 방식)
 ```bash
 sudo apt install -y \
-    build-essential \
-    git \
-    pkg-config \
-    clang \
-    llvm \
-    libbpf-dev \
-    libelf-dev \
-    zlib1g-dev \
+    python3 \
     iproute2 \
     ethtool \
     net-tools \
-    linux-headers-$(uname -r) \
+    libbpf1 \
     linux-tools-common \
     linux-tools-$(uname -r) \
-    python3 \
-    python3-numpy \
-    python3-pandas \
-    python3-matplotlib \
     htop \
     sysstat
 ```
+
+- `python3`: `verify_gate1.sh` 자동 검증 채점기 실행용
+- `iproute2`, `ethtool`: Gate 2 `veth` / `netns` / RPS 설정용
+- `libbpf1`: Gate 2에서 크로스컴파일된 `bench`가 런타임에 링크할 `libbpf` 공유 라이브러리
+- `linux-tools-$(uname -r)`: Gate 2 eBPF 점검용 `bpftool`
+
+> *(참고: 만약 나중에 호스트에서 크로스컴파일 대신 `scp`로 소스만 밀어넣고 VM에서 직접 `make`를 돌리고 싶다면, 그때 `sudo apt install -y build-essential`만 약 200 MB 추가 설치하면 됩니다. 지금 당장 `clang`/`llvm`까지 깔 필요는 없습니다!)*
 
 > **참고 (커널 업데이트로 재부팅이 필요한 경우)**  
 > 만약 `apt upgrade` 중 커널 버전이 올라가서 `linux-tools-$(uname -r)`를 못 찾는다는 메시지가 나오면, **한 번 재부팅(`sudo reboot`)** 한 뒤 다시 위 `apt install` 명령어를 실행하세요.
 
 ### 설치 확인
 ```bash
-g++ --version | head -n 1
-clang --version | head -n 1
-make --version | head -n 1
 python3 --version
 bpftool --version
+ldconfig -p | grep libbpf
 ```
-모두 정상적으로 버전 문자열이 출력되어야 합니다.
+세 명령어 모두 정상 출력되어야 합니다.
 
 ---
 
@@ -212,7 +207,7 @@ echo "--- 2단계 최종 점검 ---"
 [ "$(cat /proc/sys/kernel/sched_rt_runtime_us)" -eq -1 ] && echo "[PASS] sched_rt_runtime_us == -1" || echo "[FAIL] sched_rt_runtime_us=$(cat /proc/sys/kernel/sched_rt_runtime_us)"
 sudo chrt -f 99 true 2>/dev/null && echo "[PASS] SCHED_FIFO 99 allowed" || echo "[FAIL] SCHED_FIFO 99 denied"
 sudo chrt -i 0 true 2>/dev/null && echo "[PASS] SCHED_IDLE 0 allowed" || echo "[FAIL] SCHED_IDLE 0 denied"
-command -v g++ >/dev/null && command -v make >/dev/null && command -v clang >/dev/null && command -v python3 >/dev/null && echo "[PASS] Compilers & Python installed" || echo "[FAIL] Missing toolchain"
+command -v python3 >/dev/null && command -v bpftool >/dev/null && ldconfig -p | grep -q libbpf && echo "[PASS] Runtime tools (python3, bpftool, libbpf1) installed" || echo "[FAIL] Missing runtime tools"
 [ -f /sys/kernel/btf/vmlinux ] && echo "[PASS] Kernel BTF present" || echo "[FAIL] No BTF"
 sudo test -r /sys/kernel/tracing/events/irq/softirq_entry/format && echo "[PASS] tracefs IRQ events readable" || echo "[FAIL] tracefs not readable"
 ```
