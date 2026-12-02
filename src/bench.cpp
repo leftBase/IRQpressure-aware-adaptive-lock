@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,8 +53,12 @@
 
 static_assert(sizeof(struct irq_cpu_stats) == 128 && (sizeof(struct irq_cpu_stats) % 64) == 0,
               "irq_cpu_stats must be 64-byte aligned (128 bytes)");
+static_assert(offsetof(struct irq_cpu_stats, hardirq_total_ns) == 64,
+              "irq_cpu_stats cold fields must start at offset 64 (SPEC v5 A-3)");
 static_assert(sizeof(struct fg_state) == 128 && (sizeof(struct fg_state) % 64) == 0,
               "fg_state must be 64-byte aligned (128 bytes)");
+static_assert(sizeof(struct irq_dur_ring) == 320 && (sizeof(struct irq_dur_ring) % 64) == 0,
+              "irq_dur_ring must be 64-byte aligned (320 bytes, SPEC v5 B-1)");
 
 namespace {
 
@@ -341,15 +346,19 @@ public:
 
         struct bpf_map* irq_map_obj = bpf_object__find_map_by_name(obj_, "irq_stats_map");
         struct bpf_map* fg_map_obj = bpf_object__find_map_by_name(obj_, "fg_state_map");
-        if (!irq_map_obj || !fg_map_obj) {
-            std::fprintf(stderr, "FATAL: required eBPF maps (irq_stats_map, fg_state_map) not found\n");
+        struct bpf_map* dur_map_obj = bpf_object__find_map_by_name(obj_, "irq_dur_ring_map");
+        if (!irq_map_obj || !fg_map_obj || !dur_map_obj) {
+            std::fprintf(stderr,
+                         "FATAL: required eBPF maps (irq_stats_map, fg_state_map, irq_dur_ring_map) not found\n");
             std::exit(1);
         }
 
         int irq_fd = bpf_map__fd(irq_map_obj);
         int fg_fd = bpf_map__fd(fg_map_obj);
-        if (irq_fd < 0 || fg_fd < 0) {
-            std::fprintf(stderr, "FATAL: invalid eBPF map fd (irq=%d, fg=%d)\n", irq_fd, fg_fd);
+        int dur_fd = bpf_map__fd(dur_map_obj);
+        if (irq_fd < 0 || fg_fd < 0 || dur_fd < 0) {
+            std::fprintf(stderr, "FATAL: invalid eBPF map fd (irq=%d, fg=%d, dur=%d)\n",
+                         irq_fd, fg_fd, dur_fd);
             std::exit(1);
         }
 
@@ -378,10 +387,22 @@ public:
             std::exit(1);
         }
         fg_map_ = static_cast<volatile struct fg_state*>(fg_ptr);
+
+        dur_mmap_sz_ = round_up_page(IRQ_STATS_MAX_CPUS * sizeof(struct irq_dur_ring));
+        void* dur_ptr = mmap(nullptr, dur_mmap_sz_, PROT_READ, MAP_SHARED, dur_fd, 0);
+        if (dur_ptr == MAP_FAILED) {
+            std::perror("FATAL: mmap(irq_dur_ring_map) failed");
+            std::exit(1);
+        }
+        dur_ring_map_ = static_cast<const volatile struct irq_dur_ring*>(dur_ptr);
         active_ = true;
     }
 
     void close() {
+        if (dur_ring_map_ != nullptr) {
+            munmap(const_cast<struct irq_dur_ring*>(dur_ring_map_), dur_mmap_sz_);
+            dur_ring_map_ = nullptr;
+        }
         if (fg_map_ != nullptr) {
             munmap(const_cast<struct fg_state*>(fg_map_), fg_mmap_sz_);
             fg_map_ = nullptr;
@@ -406,14 +427,17 @@ public:
     bool active() const { return active_; }
     const volatile struct irq_cpu_stats* irq_map() const { return irq_map_; }
     volatile struct fg_state* fg_map() const { return fg_map_; }
+    const volatile struct irq_dur_ring* dur_ring_map() const { return dur_ring_map_; }
 
 private:
     struct bpf_object* obj_ = nullptr;
     std::vector<struct bpf_link*> links_;
     const volatile struct irq_cpu_stats* irq_map_ = nullptr;
     volatile struct fg_state* fg_map_ = nullptr;
+    const volatile struct irq_dur_ring* dur_ring_map_ = nullptr;
     size_t irq_mmap_sz_ = 0;
     size_t fg_mmap_sz_ = 0;
+    size_t dur_mmap_sz_ = 0;
     bool active_ = false;
 };
 

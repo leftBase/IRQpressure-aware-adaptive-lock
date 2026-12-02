@@ -66,7 +66,9 @@ _Static_assert(offsetof(struct tp_sched_switch, prev_state) == 32, "sched_switch
 _Static_assert(offsetof(struct tp_sched_switch, next_comm) == 40, "sched_switch.next_comm offset mismatch");
 _Static_assert(offsetof(struct tp_sched_switch, next_pid) == 56, "sched_switch.next_pid offset mismatch");
 _Static_assert(sizeof(struct irq_cpu_stats) == 128, "irq_cpu_stats must be 128 bytes");
+_Static_assert(offsetof(struct irq_cpu_stats, hardirq_total_ns) == 64, "irq_cpu_stats cold fields must start at cache line 1 (offset 64)");
 _Static_assert(sizeof(struct fg_state) == 128, "fg_state must be 128 bytes");
+_Static_assert(sizeof(struct irq_dur_ring) == 320, "irq_dur_ring must be 320 bytes (5 cache lines)");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -84,12 +86,28 @@ struct {
     __uint(map_flags, BPF_F_MMAPABLE);
 } fg_state_map SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, IRQ_STATS_MAX_CPUS);
+    __type(key, exp_u32);
+    __type(value, struct irq_dur_ring);
+    __uint(map_flags, BPF_F_MMAPABLE);
+} irq_dur_ring_map SEC(".maps");
+
 static __always_inline struct irq_cpu_stats *get_cpu_stats(void)
 {
     exp_u32 cpu = bpf_get_smp_processor_id();
     if (cpu >= IRQ_STATS_MAX_CPUS)
         return NULL;
     return bpf_map_lookup_elem(&irq_stats_map, &cpu);
+}
+
+static __always_inline struct irq_dur_ring *get_dur_ring(void)
+{
+    exp_u32 cpu = bpf_get_smp_processor_id();
+    if (cpu >= IRQ_STATS_MAX_CPUS)
+        return NULL;
+    return bpf_map_lookup_elem(&irq_dur_ring_map, &cpu);
 }
 
 SEC("tracepoint/irq/irq_handler_entry")
@@ -115,23 +133,24 @@ int handle_irq_exit(struct tp_irq_handler_exit *ctx)
 
     exp_u64 now = bpf_ktime_get_ns();
     exp_u64 start = st->hardirq_start_ns;
+    /* Clear mask BEFORE zeroing start_ns so A-2 double-check observes exit cleanly. */
+    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_HARDIRQ);
+    st->hardirq_start_ns = 0;
     if (start > 0 && now > start) {
         st->hardirq_total_ns += (now - start);
     }
     st->hardirq_cnt += 1;
-    st->hardirq_start_ns = 0;
-    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_HARDIRQ);
     return 0;
 }
 
 SEC("tracepoint/irq/softirq_entry")
 int handle_softirq_entry(struct tp_softirq *ctx)
 {
-    (void)ctx;
     struct irq_cpu_stats *st = get_cpu_stats();
     if (!st)
         return 0;
 
+    st->cur_softirq_vec = ctx->vec;
     st->softirq_start_ns = bpf_ktime_get_ns();
     __sync_fetch_and_or(&st->in_irq_mask, IRQ_MASK_SOFTIRQ);
     return 0;
@@ -147,6 +166,11 @@ int handle_softirq_exit(struct tp_softirq *ctx)
 
     exp_u64 now = bpf_ktime_get_ns();
     exp_u64 start = st->softirq_start_ns;
+    /* Clear mask BEFORE resetting start_ns/vec so A-2 double-check sees exit cleanly. */
+    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_SOFTIRQ);
+    st->softirq_start_ns = 0;
+    st->cur_softirq_vec = IRQ_VEC_NONE;
+
     if (start > 0 && now > start) {
         exp_u64 dur_ns = now - start;
         st->softirq_total_ns += dur_ns;
@@ -155,10 +179,16 @@ int handle_softirq_exit(struct tp_softirq *ctx)
         /* Preserve 0.1us precision for D_us^2 without risking 64-bit overflow. */
         exp_u64 d_01us = dur_ns / 100ULL;
         st->softirq_sum_sq_us += (d_01us * d_01us) / 100ULL;
+
+        /* SPEC v5 (B-1): Non-invasive per-CPU duration ring for Gate 4 empirical MRL. */
+        struct irq_dur_ring *ring = get_dur_ring();
+        if (ring) {
+            exp_u64 idx = ring->write_idx;
+            ring->dur_us[idx & IRQ_DUR_RING_MASK] = (exp_u32)(dur_ns / 1000ULL);
+            ring->write_idx = idx + 1;
+        }
     }
     st->softirq_cnt += 1;
-    st->softirq_start_ns = 0;
-    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_SOFTIRQ);
     return 0;
 }
 
