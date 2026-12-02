@@ -84,6 +84,8 @@ struct Config {
     std::string out_dir = "results";
     std::string tag = "gate2_run";
     double iters_per_us_override = 0.0;  // optional fixed calibration rate (>0 skips per-run recalibration)
+    double pressure_kappa = 2.0;         // Gate 4 irqware_p proactive attenuation sensitivity
+    double pressure_pcrit = 0.25;        // Gate 4 irqware_p high-pressure immediate-park threshold
     bool calibrate_cpark = false;
     bool bench_overhead = false;
 };
@@ -130,7 +132,7 @@ void print_usage(const char* prog) {
     std::fprintf(
         stderr,
         "Usage: sudo %s [options]\n"
-        "  --lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c>\n"
+        "  --lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c|irqware_p>\n"
         "                                 Lock algorithm (default: ttas)\n"
         "  --cs_us <int>                  Critical section CPU time in us (default: 20)\n"
         "  --non_cs_us <int>              Non-CS local work CPU time in us (default: 20)\n"
@@ -145,6 +147,8 @@ void print_usage(const char* prog) {
         "  --out_dir <dir>                Output directory for CSV files (default: results)\n"
         "  --tag <run_id>                 Tag identifier for CSV rows/samples (default: gate2_run)\n"
         "  --iters_per_us <double>        Optional fixed loop calibration rate (0=auto on CPU 4)\n"
+        "  --pressure_kappa <double>      Gate 4 irqware_p proactive attenuation kappa (default: 2.0)\n"
+        "  --pressure_pcrit <double>      Gate 4 irqware_p high-P fast-park threshold (default: 0.25)\n"
         "  --calibrate-cpark              Run 50,000-round futex ping-pong C_park calibration\n"
         "  --bench-overhead               Measure irqware_d vs irqware_c lookup & CDF cost\n"
         "  --help                         Show this help message\n",
@@ -164,7 +168,7 @@ int parse_int_arg(const char* flag, const char* val) {
 
 bool is_valid_lock(const std::string& name) {
     return name == "ttas" || name == "backoff" || name == "mutex" || name == "adaptive" ||
-           name == "flexguard" || name == "irqware_d" || name == "irqware_c";
+           name == "flexguard" || name == "irqware_d" || name == "irqware_c" || name == "irqware_p";
 }
 
 Config parse_args(int argc, char** argv) {
@@ -215,6 +219,26 @@ Config parse_args(int argc, char** argv) {
                 std::exit(1);
             }
             cfg.iters_per_us_override = v;
+        } else if (arg == "--pressure_kappa") {
+            const char* val = need_val("--pressure_kappa");
+            char* end = nullptr;
+            errno = 0;
+            double v = std::strtod(val, &end);
+            if (errno != 0 || end == val || *end != '\0' || !std::isfinite(v) || v < 0.0) {
+                std::fprintf(stderr, "FATAL: invalid double for --pressure_kappa: '%s'\n", val);
+                std::exit(1);
+            }
+            cfg.pressure_kappa = v;
+        } else if (arg == "--pressure_pcrit") {
+            const char* val = need_val("--pressure_pcrit");
+            char* end = nullptr;
+            errno = 0;
+            double v = std::strtod(val, &end);
+            if (errno != 0 || end == val || *end != '\0' || !std::isfinite(v) || v <= 0.0) {
+                std::fprintf(stderr, "FATAL: invalid double for --pressure_pcrit: '%s'\n", val);
+                std::exit(1);
+            }
+            cfg.pressure_pcrit = v;
         } else if (arg == "--calibrate-cpark") {
             cfg.calibrate_cpark = true;
         } else if (arg == "--bench-overhead") {
@@ -615,10 +639,56 @@ int run_bench_overhead(const Config& cfg) {
     t1 = exp_util::now_mono_ns();
     const double cont_inirq_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
 
+    // 4b) irqware_p fast-path (no IRQ)
+    mock_irq[0].in_irq_mask = 0;
+    t0 = exp_util::now_mono_ns();
+    for (uint64_t i = 0; i < kDataIters; ++i) {
+        int32_t oc = mock_owner_cpu.load(std::memory_order_relaxed);
+        sink += exp_ctrl::get_pressure_spin_budget(oc, policy, irq_ptr);
+    }
+    t1 = exp_util::now_mono_ns();
+    const double press_noirq_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
+
+    // 4c) irqware_p high-P fast-park (in IRQ, skips now_ns()!)
+    {
+        uint32_t next_idx = 0;
+        auto& tbl = policy.inactive_slot(next_idx);
+        tbl = policy.load_active();
+        tbl.budget_in_irq_fast_p[0] = 0ULL;
+        policy.publish(next_idx);
+    }
+    mock_irq[0].in_irq_mask = IRQ_MASK_SOFTIRQ;
+    mock_irq[0].softirq_start_ns = exp_util::now_mono_ns();
+    t0 = exp_util::now_mono_ns();
+    for (uint64_t i = 0; i < kDataIters; ++i) {
+        int32_t oc = mock_owner_cpu.load(std::memory_order_relaxed);
+        sink += exp_ctrl::get_pressure_spin_budget(oc, policy, irq_ptr);
+    }
+    t1 = exp_util::now_mono_ns();
+    const double press_inirq_fast_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
+
+    // 4d) irqware_p mixed-envelope 4-bin age lookup (in IRQ, 1 vDSO now_ns())
+    {
+        uint32_t next_idx = 0;
+        auto& tbl = policy.inactive_slot(next_idx);
+        tbl = policy.load_active();
+        tbl.budget_in_irq_fast_p[0] = UINT64_MAX;
+        policy.publish(next_idx);
+    }
+    mock_irq[0].softirq_start_ns = exp_util::now_mono_ns();
+    t0 = exp_util::now_mono_ns();
+    for (uint64_t i = 0; i < kDataIters; ++i) {
+        int32_t oc = mock_owner_cpu.load(std::memory_order_relaxed);
+        sink += exp_ctrl::get_pressure_spin_budget(oc, policy, irq_ptr);
+    }
+    t1 = exp_util::now_mono_ns();
+    const double press_inirq_mixed_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
+
     // Synthetic realistic 128-sample bimodal wall_hold_ns dataset (80% ~20us CS + 20% ~220us IRQ)
     constexpr size_t M = exp_util::SampleRing::kCapacity;
     uint64_t base_samples[M];
     uint64_t scratch[M];
+    uint32_t mock_durs[IRQ_DUR_RING_SIZE];
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
     for (size_t i = 0; i < M; ++i) {
         rng ^= rng << 13;
@@ -629,6 +699,9 @@ int run_bench_overhead(const Config& cfg) {
         } else {
             base_samples[i] = 18000ULL + (rng % 4000ULL);
         }
+    }
+    for (size_t i = 0; i < IRQ_DUR_RING_SIZE; ++i) {
+        mock_durs[i] = ((i & 3u) == 0u) ? 55u : 6u;  // 75% 6us short + 25% 55us heavy
     }
 
     // 5) Control Plane Discrete 8-grid solver (10K iterations, M=128)
@@ -649,6 +722,18 @@ int run_bench_overhead(const Config& cfg) {
     t1 = exp_util::now_mono_ns();
     const double ctrl_cont_us = (static_cast<double>(t1 - t0) / static_cast<double>(kCtrlIters)) / 1000.0;
 
+    // 7) Control Plane Pressure solver (Continuous CDF + 64-slot 4-bin age builder)
+    uint64_t mock_bins[exp_ctrl::kAgeBins];
+    t0 = exp_util::now_mono_ns();
+    for (uint64_t i = 0; i < kCtrlIters; ++i) {
+        std::memcpy(scratch, base_samples, sizeof(base_samples));
+        uint64_t tau0 = exp_ctrl::compute_exact_continuous_tau_ns(scratch, M, cpark_ns);
+        exp_ctrl::compute_pressure_age_bins(mock_durs, IRQ_DUR_RING_SIZE, tau0, cpark_ns, 30.0, mock_bins);
+        sink += mock_bins[1];
+    }
+    t1 = exp_util::now_mono_ns();
+    const double ctrl_press_us = (static_cast<double>(t1 - t0) / static_cast<double>(kCtrlIters)) / 1000.0;
+
     asm volatile("" : "+r"(sink) : : "memory");
 
     std::printf("[bench-overhead] data_iters=%llu ctrl_iters=%llu M=%zu cpark_us=%d\n",
@@ -659,8 +744,10 @@ int run_bench_overhead(const Config& cfg) {
                 disc_noirq_ns, disc_inirq_ns);
     std::printf("  dataplane_ns: irqware_c(no_irq)=%.2f  irqware_c(in_irq)=%.2f\n",
                 cont_noirq_ns, cont_inirq_ns);
-    std::printf("  ctrlplane_us: discrete_8grid=%.3f  continuous_O_MlogM=%.3f\n",
-                ctrl_disc_us, ctrl_cont_us);
+    std::printf("  dataplane_ns: irqware_p(no_irq)=%.2f  irqware_p(highP_fast)=%.2f  irqware_p(mixed_age)=%.2f\n",
+                press_noirq_ns, press_inirq_fast_ns, press_inirq_mixed_ns);
+    std::printf("  ctrlplane_us: discrete_8grid=%.3f  continuous_O_MlogM=%.3f  pressure_cdf_age64=%.3f\n",
+                ctrl_disc_us, ctrl_cont_us, ctrl_press_us);
 
     if (!cfg.out_dir.empty()) {
         ensure_dir_exists(cfg.out_dir);
@@ -670,11 +757,12 @@ int run_bench_overhead(const Config& cfg) {
             std::perror(("FATAL: failed to open " + path).c_str());
             return 1;
         }
-        ofs << "metric,irqware_d,irqware_c,unit\n"
+        ofs << "metric,irqware_d,irqware_c,irqware_p,unit\n"
             << std::fixed << std::setprecision(3)
-            << "dataplane_no_irq," << disc_noirq_ns << "," << cont_noirq_ns << ",ns\n"
-            << "dataplane_in_irq," << disc_inirq_ns << "," << cont_inirq_ns << ",ns\n"
-            << "ctrlplane_cdf_solver," << ctrl_disc_us << "," << ctrl_cont_us << ",us\n";
+            << "dataplane_no_irq," << disc_noirq_ns << "," << cont_noirq_ns << "," << press_noirq_ns << ",ns\n"
+            << "dataplane_in_irq," << disc_inirq_ns << "," << cont_inirq_ns << "," << press_inirq_fast_ns << ",ns\n"
+            << "dataplane_in_irq_mixed," << disc_inirq_ns << "," << cont_inirq_ns << "," << press_inirq_mixed_ns << ",ns\n"
+            << "ctrlplane_cdf_solver," << ctrl_disc_us << "," << ctrl_cont_us << "," << ctrl_press_us << ",us\n";
     }
     return 0;
 }
@@ -955,11 +1043,14 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
         pol_mode = exp_ctrl::PolicyMode::kDiscrete;
     } else if (cfg.lock_name == "irqware_c") {
         pol_mode = exp_ctrl::PolicyMode::kContinuous;
+    } else if (cfg.lock_name == "irqware_p") {
+        pol_mode = exp_ctrl::PolicyMode::kPressure;
     }
     const size_t max_trace_rows = static_cast<size_t>(cfg.duration_sec) * 120ULL + 128ULL;
     exp_ctrl::ControlPlane ctrl_plane(
         policy, bpf.irq_map(), sample_rings,
-        static_cast<uint64_t>(cfg.cpark_us) * 1000ULL, pol_mode, max_trace_rows);
+        static_cast<uint64_t>(cfg.cpark_us) * 1000ULL, pol_mode, max_trace_rows,
+        bpf.dur_ring_map(), cfg.pressure_kappa, cfg.pressure_pcrit);
 
     const uint32_t expected_ready =
         static_cast<uint32_t>(kNumBgWorkers + kNumLockWorkers + (use_fifo99 ? 1 : 0));
@@ -1302,7 +1393,7 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
             std::exit(1);
         }
         ofs << "time_ms,lock,cpu0_irq_pressure,cpu0_mean_D_us,cpu0_E_D2_us2,"
-               "tau_base_us,in_irq_budget_or_exp_us,burst_regime,ctrl_compute_ns\n";
+               "tau_base_us,in_irq_budget_or_exp_us,burst_regime,ctrl_compute_ns,pressure_P,severity_S\n";
         ofs << std::fixed << std::setprecision(4);
         for (const auto& r : ctrl_plane.trace()) {
             ofs << r.time_ms << ","
@@ -1313,7 +1404,9 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
                 << r.tau_base_us << ","
                 << r.in_irq_budget_or_exp_us << ","
                 << r.burst_regime << ","
-                << r.ctrl_compute_ns << "\n";
+                << r.ctrl_compute_ns << ","
+                << r.pressure_P << ","
+                << r.severity_S << "\n";
         }
         if (!ofs.good()) {
             std::fprintf(stderr, "FATAL: write error on %s\n", path.c_str());
@@ -1410,7 +1503,8 @@ int main(int argc, char** argv) {
 
     const bool require_bpf =
         (cfg.mode == "veth" || cfg.lock_name == "flexguard" ||
-         cfg.lock_name == "irqware_d" || cfg.lock_name == "irqware_c");
+         cfg.lock_name == "irqware_d" || cfg.lock_name == "irqware_c" ||
+         cfg.lock_name == "irqware_p");
 
     BpfSession bpf;
     if (require_bpf || file_exists(cfg.bpf_obj)) {
@@ -1446,6 +1540,8 @@ int main(int argc, char** argv) {
         run_benchmark<exp_lock::IrqwareDiscreteLock>(cfg, iters_per_us, bpf);
     } else if (cfg.lock_name == "irqware_c") {
         run_benchmark<exp_lock::IrqwareContinuousLock>(cfg, iters_per_us, bpf);
+    } else if (cfg.lock_name == "irqware_p") {
+        run_benchmark<exp_lock::IrqwarePressureLock>(cfg, iters_per_us, bpf);
     }
 
     return 0;

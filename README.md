@@ -1,59 +1,63 @@
-# IRQ-Pressure-Aware Adaptive Futex Lock Benchmark
+# Interrupt Request Pressure-Aware Adaptive Lock (`irqware_d`, `irqware_c`, `irqware_p`)
 
-Linux (Ubuntu 24.04 VM, 6 vCPUs: CPU 0..5) 환경에서 IRQ/SoftIRQ 선점이 락 경합과 백그라운드 처리량에 미치는 영향을 측정하고, 2단계 IRQ-인지 적응형 Futex 락(`irqware_d` vs `irqware_c`)을 검증하기 위한 실험 저장소입니다.
+리눅스 환경에서 인터럽트(Interrupt Request) 선점이 락 경합과 백그라운드 처리량에 미치는 손실을 측정하고, 이를 해결하는 3세대 적응형 락(`irqware_d`, `irqware_c`, `irqware_p`)을 설계·검증한 프로젝트입니다.
 
-## 문서 구조 (`docs/`)
+---
 
-- **전체 기준 스펙**
-  - [docs/irq_aware_lock_benchmark_specification_v4.md](docs/irq_aware_lock_benchmark_specification_v4.md): **최종 기준 스펙 (Full v4: Discrete vs. Continuous, 1/1 128-slot SampleRing, `--warmup_ms 500`, 프리셋 스윕)**
-  - [docs/v3 to v4 변경점과 가이드.md](docs/v3%20to%20v4%20변경점과%20가이드.md): v3 → v4 변경점 요약 및 최종 검증 가이드
-  - [docs/spec.md](docs/spec.md) / [docs/gemini-spec-v1.ko.md](docs/gemini-spec-v1.ko.md): 이전 v1/v2 스펙 (참고용)
-- **단계별 가이드 (Gate별 폴더 정리)**
-  - **Gate 1 (완료 ✅)**: [docs/gate1/00-setup-roadmap.md](docs/gate1/00-setup-roadmap.md) (`00`~`05`: VM 세팅, RT Throttling 해제, WSL2 빌드·주입, Gate 1 검증 통과)
-  - **Gate 2 (완료 ✅)**: [docs/gate2/00-gate2-roadmap.md](docs/gate2/00-gate2-roadmap.md) (`00`~`05`: eBPF + `veth` SoftIRQ + Control Plane + 7종 락 검증 통과, Extra 연구노트)
-  - **Gate 3 (실행 & 스윕 아카이브)**:
-    - [docs/gate3/00-gate3-roadmap-and-guide.md](docs/gate3/00-gate3-roadmap-and-guide.md): Gate 3 최초 실행 가이드 (Try 01)
-    - [docs/gate3/02-try02-rebuild-and-pareto-guide.md](docs/gate3/02-try02-rebuild-and-pareto-guide.md): **Try 02 무지성 재빌드 & `6×7` 밀집 파레토 스윕 가이드**
-    - [docs/try/README.md](docs/try/README.md): **회차별 스윕 아카이브 (`try/01`, `try/02`, ...)** — 휴리스틱, 입력 변수, 그래프, 포스트모템 영구 보관
+## 1. 문제 의식, 선행 연구, 핵심 아이디어
 
-## 디렉터리 구조 (현재: Gate 2 구현 완료)
+* **문제**: 네트워크 패킷 수신 같은 인라인 소프트웨어 인터럽트(Inline Software Interrupt)는 스레드 문맥 전환(Context Switch) 없이 락 보유자의 커널 스택 위에서 즉시 실행됩니다. 이로 인해 락 보유 시간이 갑자기 늘어나며, 다른 코어의 대기자들은 쓸모없는 스핀으로 연산 자원을 낭비합니다.
+* **선행 연구의 한계**: 기존 스핀-블록 이론(Karlin 경쟁 분석, 적응형 뮤텍스)은 정적인 보유 시간만 가정합니다. 최신 연구인 FlexGuard(2025)는 커널의 `sched_switch` 추적점으로 스레드 선점을 감지하지만, 문맥 전환을 일으키지 않는 인라인 소프트웨어 인터럽트는 전혀 감지하지 못합니다.
+* **핵심 아이디어**: 커널 추적점(`irq_handler`, `softirq`, `sched_switch`)을 메모리 매핑(`BPF_F_MMAPABLE`)으로 사용자 공간에 직접 공유하여, 시스템 호출 없이 수 나노초 만에 락 보유자 코어의 실시간 인터럽트 상태와 부하를 읽고 스핀 예산을 즉시 조정합니다.
 
-```text
-IRQpressure-aware-adaptive-lock/
-├── Makefile                  # Gate 2: irq_mon.bpf.o, bench, udp_burst_sender, udp_sink 빌드
-├── README.md
-├── .gitignore
-├── bpf/
-│   ├── shared_structs.h      # 64B 정렬 eBPF <-> 유저 C++ 공용 구조체 (irq_cpu_stats, fg_state)
-│   └── irq_mon.bpf.c         # hardirq + softirq + sched_switch (FlexGuard + ksoftirqd, BPF_F_MMAPABLE)
-├── net/
-│   ├── setup_veth.sh         # ns_tx(veth_tx 10.10.0.1) <-> root(veth_rx 10.10.0.2), RPS=CPU 0
-│   ├── teardown_veth.sh      # ns_tx / veth_rx 정리
-│   ├── udp_burst_sender.c    # CPU 5 sendmmsg() 생성기 (Paced / Burst / Dynamic Step)
-│   └── udp_sink.c            # CPU 5 recvmmsg() 드레인
-├── src/
-│   ├── pinning.h             # CPU 코어 핀닝, SCHED_FIFO/SCHED_IDLE/SCHED_OTHER (VM Freeze Guard)
-│   ├── timing.h              # CLOCK_MONOTONIC / CLOCK_THREAD_CPUTIME_ID, 캘리브레이션, SampleRing(128, 1/1)
-│   ├── control_plane.h       # 10ms Control Plane, Discrete 8-grid & Exact Continuous CDF, SWMR 더블 버퍼
-│   ├── locks.h               # 7종 락: ttas, backoff, mutex, adaptive, flexguard, irqware_d, irqware_c
-│   └── bench.cpp             # 오케스트레이터, Mode A/B, --calibrate-cpark, --bench-overhead, CSV 1~4
-├── scripts/
-│   ├── verify_gate1.sh       # Gate 1 자동 검증 스크립트 (--skip-build)
-│   └── verify_gate2.sh       # Gate 2 자동 검증 스크립트 (--skip-build)
-└── docs/
-    ├── gate1/                # Gate 1 넘버링 가이드 (00 ~ 05)
-    ├── gate2/                # Gate 2 넘버링 가이드 (00 ~ 04)
-    └── ...
-```
+---
 
-*(Gate 3에서 `scripts/run_sweeps.py`, `scripts/plot_results.py`, `docs/gate3/`가 추가됩니다.)*
+## 2. 수학적 원리
 
-## 빠른 빌드 및 검증 명령 (WSL2 크로스컴파일 → VM 실행)
+1. **경험적 누적 분포 손실 최소화**: 최근 128개 락 보유 시간 표본 $w_i$와 실측된 파킹·기상 편도 비용 $C_{\text{park}}$에 대해 기대 대기 비용을 최소화하는 기준 스핀 예산 $\tau^*$를 10밀리초마다 계산합니다.
+   $$\hat{L}(\tau) = \frac{1}{M}\sum_{w_i \le \tau} w_i + (\tau + C_{\text{park}})\bigl(1 - \hat{F}(\tau)\bigr)$$
+2. **무차원 인터럽트 부하 물리량 $P(t)$**: 복합 푸아송 과정에서 락 보유 시간의 분산은 평균 점유율 $\rho = \lambda \mathbb{E}[D]$가 아니라 2차 적률 $\lambda \mathbb{E}[D^2]$에 비례합니다. 임의 시점에 조우하는 인터럽트의 길이-가중 유효 지속 시간 $D_{\text{eff}} = \dfrac{\mathbb{E}[D^2]}{\mathbb{E}[D]}$를 $C_{\text{park}}$로 나눈 충격 강도 $S = \dfrac{D_{\text{eff}}}{C_{\text{park}}}$와 점유율 $\rho$를 곱하면 무차원 순시 부하가 유도됩니다.
+   $$\Pi_{\text{inst}}(t) = \rho(t)\cdot S(t) = \frac{\lambda(t)\,\mathbb{E}[D^2](t)}{C_{\text{park}}}$$
+   여기에 비대칭 지수 가중 이동 평균 필터(상승 $\alpha_{\text{up}}=0.70$, 하강 $\alpha_{\text{down}}=0.35$)를 적용해 동적 부하 $P(t)$를 구하고, 평시 예산을 $\tau_{\text{normal}} = \dfrac{\tau_0}{1 + \kappa P(t)}$로 선제 감쇠시킵니다.
 
-```bash
-# 1) WSL2에서 Gate 2 전체 빌드
-make clean && make gate2
+---
 
-# 2) VM (/home/clyde/irqlock)에서 Gate 2 자동 검증 (--cpark_us 18 실측값 적용)
-sudo bash scripts/verify_gate2.sh --skip-build --cpark_us 18
-```
+## 3. 제안 락 3종 제원
+
+세 락 모두 손실된 기상 신호를 방지하는 3상태 Fast Userspace Mutex와 이중 버퍼 정책 테이블을 사용합니다.
+
+| 락 | 제어 방식 (10밀리초 Control Plane) | 인터럽트 중 대응 (Data Plane) | 조회 지연 (평시 / 인터럽트 중) |
+| :--- | :--- | :--- | :---: |
+| **`irqware_d`** | 8점 고정 격자 누적 분포 최소화 + 이진 버스트 판정 | 이진 스위치 (`0` 또는 기준 예산) | `0.44 ns` / `0.58 ns` |
+| **`irqware_c`** | 정확 연속 누적 분포 최소화 + 대칭 이동 평균 | 경과 시간 측정 후 잔여 시간과 $C_{\text{park}}$ 비교 | `0.83 ns` / `17.99 ns` |
+| **`irqware_p`** | 정확 연속 누적 분포 + 무차원 부하 $P(t)$ 선제 감쇠 + 64표본 4구간 경과 시간 표 | 고부하·고심각도 시 시계 호출 없이 즉시 파킹; 혼합 구간만 4구간 표 조회 | `0.57 ns` / **`0.55 ns`** (고부하) |
+
+*(Control Plane 연산 시간은 3종 모두 10밀리초당 `0.36 µs`, 코어 점유율 `0.004%` 미만입니다.)*
+
+---
+
+## 4. 가상 머신 구조와 벤치마크 설계
+
+* **시스템 구조**: Ubuntu 24.04.5 (Linux 7.0.0, 6개 가상 중앙 처리 장치, 실측 $C_{\text{park}} \approx 17.5\text{ }\mu\text{s}$).
+  * **코어 0**: 락 작업자 `L0`(`SCHED_FIFO 10`) 및 주 소프트웨어 인터럽트 대상 (`veth_rx` Receive Packet Steering)
+  * **코어 1~3**: 락 작업자 `L1~L3`(`SCHED_FIFO 10`) + 백그라운드 작업자 `B1~B3`(`SCHED_IDLE 0`)
+  * **코어 4**: 루프 보정 및 10밀리초 Control Plane (`SCHED_OTHER`, 인터럽트 격리)
+  * **코어 5**: `ns_tx` 네트워크 네임스페이스 패킷 생성기(`sendmmsg`) 및 수신 드레인(`recvmmsg`)
+* **조절하는 조건**: 임계 구역 길이(`2, 3, 8, 12, 16, 25, 60 µs`), 선점 유형(무부하, `SCHED_FIFO 99` 스레드 선점, 정상 상태 버스트 6단계, 동일 평균 부하 대조, 3초 동적 계단, 시드 고정 비주기적 랜덤 인벨롭 4종, 적대적 4종: 전 4코어 Receive Packet Steering·3~7밀리초 돌발 버스트·초단기 고빈도 인터럽트·2마이크로초 임계 구역).
+* **측정 지표**: 락 처리량, 백그라운드 작업자 처리량 및 중앙 처리 장치 점유율, 락 대기 시간 중앙값·99번째 백분위수, 벽시계·스레드 보유 시간, 문맥 전환 횟수, 커널 소프트웨어 인터럽트 통계, Jain 공정성 지수, Data/Control Plane 지연.
+* **비교 대상 (8종)**: `ttas`, `backoff`, `mutex`, `adaptive`, `flexguard`, `irqware_d`, `irqware_c`, `irqware_p`.
+
+---
+
+## 5. 성능 비교 결론과 정리
+
+실험 결과 평균 점유율이 더 낮은 버스트(`10.6%`)가 균일 부하(`11.6%`)보다 락 보유 시간 99번째 백분위수와 분산을 약 2배 팽창시켜 2차 적률 기반 부하 모델의 타당성이 입증되었습니다. 문맥 전환 선점에서는 `4.1%`의 백그라운드 자원을 지키던 `flexguard`가 인라인 소프트웨어 인터럽트에서는 `0.0%`로 완전히 무력화된 반면, 제안 락들은 `cs_us = 12 µs` 기준 무부하 오버헤드를 `1.1~1.7%`로 억제하면서 `ttas` 처리량의 `97.2~98.8%`를 유지하고 백그라운드 점유율 `5.1~10.1%`를 구출했으며 `mutex` 대비 대기 시간 99번째 백분위수를 `33~58%` 단축했습니다. 또한 임계 구역이 $C_{\text{park}}$를 넘으면(`25, 60 µs`) 별도 조정 없이 자동으로 전면 파킹 모드로 전환되어 `mutex`와 동일한 `59~67%`의 백그라운드 점유율을 확보했습니다.
+
+세 세대 중 `irqware_p`는 모든 소프트웨어 인터럽트 및 랜덤 인벨롭 구간(8개 시나리오 전부)에서 `irqware_d < irqware_c < irqware_p` 순으로 최고 백그라운드 보존율을 기록했고, 고부하 조회 지연도 `0.55 ns`로 `irqware_c`보다 33배 빨랐습니다. 전 4코어 동시 분산 부하(`97.9%` 처리량, 공정성 `0.997`)와 3~7밀리초 돌발 버스트(`98.5%` 처리량)도 안정적으로 방어했습니다. 다만 초단기 고빈도 인터럽트에서는 즉시 파킹 과민 반응으로 `-4.3%` 처리량 손실이 발생했고, 파킹 비용의 9분의 1인 극초단기 임계 구역(`2 µs`)에서는 기상 비용과 락 가로채기로 인해 대기 시간 99번째 백분위수가 `ttas` 대비 `2.96배` 증가했습니다. 따라서 `irqware_p`는 경성 실시간 제어기가 아니라, 비주기적 인라인 소프트웨어 인터럽트와 백그라운드 작업이 공존하고 임계 구역이 $0.3\,C_{\text{park}} \lesssim cs \lesssim C_{\text{park}}$ 범위인 클라우드 서버 및 리눅스 온보드 컴퓨팅 환경에 가장 적합한 락입니다.
+
+---
+
+## 6. 문서 안내
+
+* **단계별 설계 및 실행 문서**: [docs/gate1/](docs/gate1/00-setup-roadmap.md) · [docs/gate2/](docs/gate2/00-gate2-roadmap.md) · [docs/gate3/](docs/gate3/00-gate3-roadmap-and-guide.md) · [docs/gate4/](docs/gate4/00-irqware-p-concept-and-math.md)
+* **실험 회차별 아카이브 (Try 01~05)**: [docs/try/README.md](docs/try/README.md)
