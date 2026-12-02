@@ -1,6 +1,6 @@
 # IRQ-Pressure-Aware Adaptive Futex Lock Benchmark
 
-Linux (Ubuntu 24.04 VM, 6 vCPUs: CPU 0..5) 환경에서 IRQ/SoftIRQ 선점이 락 경합과 백그라운드 처리량에 미치는 영향을 측정하고, 2단계 IRQ-인지 적응형 Futex 락(`ours_discrete` vs `ours_continuous`)을 검증하기 위한 실험 저장소입니다.
+Linux (Ubuntu 24.04 VM, 6 vCPUs: CPU 0..5) 환경에서 IRQ/SoftIRQ 선점이 락 경합과 백그라운드 처리량에 미치는 영향을 측정하고, 2단계 IRQ-인지 적응형 Futex 락(`irqware_d` vs `irqware_c`)을 검증하기 위한 실험 저장소입니다.
 
 ## 문서 구조 (`docs/`)
 
@@ -31,7 +31,7 @@ IRQpressure-aware-adaptive-lock/
 │   ├── pinning.h             # CPU 코어 핀닝, SCHED_FIFO/SCHED_IDLE/SCHED_OTHER (VM Freeze Guard)
 │   ├── timing.h              # CLOCK_MONOTONIC / CLOCK_THREAD_CPUTIME_ID, 캘리브레이션, SampleRing(128, 1/1)
 │   ├── control_plane.h       # 10ms Control Plane, Discrete 8-grid & Exact Continuous CDF, SWMR 더블 버퍼
-│   ├── locks.h               # 7종 락: ttas, backoff, mutex, adaptive, flexguard, ours_discrete, ours_continuous
+│   ├── locks.h               # 7종 락: ttas, backoff, mutex, adaptive, flexguard, irqware_d, irqware_c
 │   └── bench.cpp             # 오케스트레이터, Mode A/B, --calibrate-cpark, --bench-overhead, CSV 1~4
 ├── scripts/
 │   ├── verify_gate1.sh       # Gate 1 자동 검증 스크립트 (--skip-build)

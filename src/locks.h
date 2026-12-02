@@ -17,14 +17,15 @@
 #include <cstdlib>
 #include <cstring>
 
+// 락 보관함
 // SPEC v4 §7: All 7 Required Locks sharing a common interface:
 //   1. ttas            : 3-state futex lock with budget = UINT64_MAX (pure spin)
 //   2. backoff         : TTAS with exponential __builtin_ia32_pause() backoff
 //   3. mutex           : Standard pthread_mutex_t
 //   4. adaptive        : pthread_mutex_t with PTHREAD_MUTEX_ADAPTIVE_NP
 //   5. flexguard       : budget = (fg_map->num_preempted_cs == 0) ? UINT64_MAX : 0
-//   6. ours_discrete   : Variant A (8-grid discrete CDF + binary in_irq_mask switch)
-//   7. ours_continuous : Variant B (exact continuous CDF + elapsed residual IRQ deduction)
+//   6. irqware_d       : Variant A (8-grid discrete CDF + binary in_irq_mask switch)
+//   7. irqware_c       : Variant B (exact continuous CDF + elapsed residual IRQ deduction)
 
 namespace exp_lock {
 
@@ -380,14 +381,14 @@ private:
     volatile struct fg_state* fg_map_;
 };
 
-// 6) ours_discrete: Variant A (SPEC v4 §6 & §7)
+// 6) irqware_d: Variant A (SPEC v4 §6 & §7)
 //    8-grid discrete CDF + binary in_irq_mask switch (NO now_ns() on budget lookup).
-class OursDiscreteLock {
+class IrqwareDiscreteLock {
 public:
-    explicit OursDiscreteLock(const LockContext& ctx)
+    explicit IrqwareDiscreteLock(const LockContext& ctx)
         : irq_map_(ctx.irq_map), policy_(ctx.policy) {
         if (irq_map_ == nullptr || policy_ == nullptr) {
-            std::fprintf(stderr, "FATAL: OursDiscreteLock requires irq_stats_map and policy\n");
+            std::fprintf(stderr, "FATAL: IrqwareDiscreteLock requires irq_stats_map and policy\n");
             std::exit(1);
         }
     }
@@ -411,14 +412,14 @@ private:
     const exp_ctrl::PolicyDoubleBuffer* policy_;
 };
 
-// 7) ours_continuous: Variant B (SPEC v4 §6 & §7)
+// 7) irqware_c: Variant B (SPEC v4 §6 & §7)
 //    Exact continuous CDF tau* + elapsed-time residual IRQ deduction.
-class OursContinuousLock {
+class IrqwareContinuousLock {
 public:
-    explicit OursContinuousLock(const LockContext& ctx)
+    explicit IrqwareContinuousLock(const LockContext& ctx)
         : irq_map_(ctx.irq_map), policy_(ctx.policy) {
         if (irq_map_ == nullptr || policy_ == nullptr) {
-            std::fprintf(stderr, "FATAL: OursContinuousLock requires irq_stats_map and policy\n");
+            std::fprintf(stderr, "FATAL: IrqwareContinuousLock requires irq_stats_map and policy\n");
             std::exit(1);
         }
     }

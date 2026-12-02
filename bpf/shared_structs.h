@@ -29,6 +29,12 @@ typedef uint64_t exp_u64;
  * 64-byte aligned (sizeof == 128) to avoid cross-CPU false sharing.
  * Timestamps use bpf_ktime_get_ns() == CLOCK_MONOTONIC in user space.
  */
+
+ // 구조체 시작주소와 전체크기를 64바이트의 배수로 정렬해 구조체 정의 - cpu 캐시라인 1칸 크기 64비트
+ // 1. irq_cpu_stats 구조체 정의 - 128 바이트
+ // 2. fg_worker_slot 구조체 정의
+ // 3. fg_state 구조체 정의 - 128 바이트
+ //  cpu가 동시에 같은 캐시라인을 건드려 False Sharing이 발생하는 것을 방지하기 위해 64바이트 정렬
 struct irq_cpu_stats {
     exp_u32 in_irq_mask;           /* bit 0 = Hard IRQ active, bit 1 = SoftIRQ active */
     exp_u32 _pad;
@@ -49,7 +55,9 @@ struct irq_cpu_stats {
  * Faithful SOSP '25 FlexGuard-emulated state (driven strictly by sched_switch).
  * User workers register kernel TID via syscall(SYS_gettid) and toggle in_cs around CS.
  */
-struct fg_worker_slot {
+
+
+ struct fg_worker_slot {
     exp_u32 tid;
     exp_u32 in_cs;
     exp_u32 is_preempted;
