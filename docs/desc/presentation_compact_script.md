@@ -1,7 +1,8 @@
 # 발표 실전압축 패키지 — 핵심 수식 · 30초 완결 대본 · 4장 그래프 가이드
 
 > **목적**: 시간 없을 때 **전문가처럼 논리 빈틈없이 슥 읽고 넘어가기 위한 실전압축본**입니다.  
-> **관련 코드 수정 완료**: `scripts/plot_results.py`가 기본 실행 시 기존 11장 대신 **딱 4장의 핵심 그래프**만 출력하도록 압축했고, `scripts/run_sweeps.py`에 최소 실행 프리셋 `--preset slides`를 추가했습니다.
+> **관련 코드 수정 완료**: `scripts/plot_results.py`가 기본 실행 시 기존 11장 대신 **딱 4장의 핵심 그래프**만 출력하도록 압축했고, `scripts/run_sweeps.py`에 최소 실행 프리셋 `--preset slides`를 추가했습니다.  
+> **4장 그래프 A/B 비교 뷰어**: [slides_ab_comparison.md](file:///C:/Users/Public/Documents/bigdata/IRQpressure-aware-adaptive-lock/docs/desc/slides_ab_comparison.md) (`figures_slides_try04` vs 최신 패치 `figures_slides` 나란히 보기)
 
 ---
 
