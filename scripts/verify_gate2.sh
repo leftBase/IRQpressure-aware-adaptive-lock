@@ -248,6 +248,19 @@ check(cont_ovh < 3.0,
       f"Zero-IRQ overhead (irqware_c vs ttas @ cs=5us): {cont_ovh:+.2f}% "
       f"(irqware_c={cont_ops:.1f} vs ttas={ttas_ops:.1f} ops/s; req < 3.0%)")
 
+# 6) CPU 4 Calibration Integrity Guard: under active veth SoftIRQ on CPU 0,
+#    IRQ-free CPU 1 wall_hold_p50 must stay within +/-15% of target cs_us (20us).
+per_core_path = os.path.join(out_dir, "per_core.csv")
+cpu1_p50_us = 0.0
+with open(per_core_path, newline="") as f:
+    for row in csv.DictReader(f):
+        if row["tag"] == "ttas_veth" and row["core"] == "1":
+            cpu1_p50_us = float(row["wall_hold_p50_ns"]) / 1000.0
+            break
+check(17.0 <= cpu1_p50_us <= 23.0,
+      f"CPU 4 Calibration Guard (ttas_veth CPU 1 wall_hold_p50): {cpu1_p50_us:.2f} us "
+      f"(req 17.0..23.0 us for cs_us=20; catches CPU 0 SoftIRQ contamination)")
+
 print("")
 if failures:
     print(f"GATE 2 VERIFICATION FAILED ({len(failures)} check(s) failed).")

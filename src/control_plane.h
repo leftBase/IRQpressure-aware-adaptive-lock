@@ -189,6 +189,11 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
         return tbl.tau_base_cont[0];
     }
     uint64_t budget = tbl.tau_base_cont[owner_cpu];
+    if (budget == 0) {
+        // Base CS alone already exceeds C_park (parking is optimal even without IRQ).
+        // Never allow an active IRQ to re-enable spinning above 0.
+        return 0;
+    }
     if (irq_map != nullptr) {
         const uint32_t mask1 = __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE);
         if (mask1 != 0) {
@@ -208,12 +213,12 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
             }
             const uint64_t exp_irq = tbl.expected_irq_ns[owner_cpu];
             const uint64_t rem_irq = (exp_irq > elapsed) ? (exp_irq - elapsed) : (exp_irq / 2);
-            if (rem_irq >= tbl.cpark_ns) {
-                // Remaining IRQ alone exceeds park/wake break-even cost -> park immediately.
+            const uint64_t est_total_wait = rem_irq + (budget / 2);
+            if (rem_irq >= tbl.cpark_ns || est_total_wait >= tbl.cpark_ns) {
+                // Residual IRQ (+ expected remaining CS) exceeds C_park -> park immediately.
                 budget = 0;
             } else if (rem_irq > budget) {
-                // Remaining IRQ is shorter than C_park -> keep spinning through it rather than
-                // paying a wasteful C_park sleep right before the IRQ finishes.
+                // Even combined wait is shorter than C_park -> spin through short IRQ cleanly.
                 budget = rem_irq;
             }
         }

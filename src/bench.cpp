@@ -83,6 +83,7 @@ struct Config {
     std::string bpf_obj = "bpf/irq_mon.bpf.o";
     std::string out_dir = "results";
     std::string tag = "gate2_run";
+    double iters_per_us_override = 0.0;  // optional fixed calibration rate (>0 skips per-run recalibration)
     bool calibrate_cpark = false;
     bool bench_overhead = false;
 };
@@ -143,6 +144,7 @@ void print_usage(const char* prog) {
         "  --bpf_obj <path>               Path to compiled eBPF object (default: bpf/irq_mon.bpf.o)\n"
         "  --out_dir <dir>                Output directory for CSV files (default: results)\n"
         "  --tag <run_id>                 Tag identifier for CSV rows/samples (default: gate2_run)\n"
+        "  --iters_per_us <double>        Optional fixed loop calibration rate (0=auto on CPU 4)\n"
         "  --calibrate-cpark              Run 50,000-round futex ping-pong C_park calibration\n"
         "  --bench-overhead               Measure irqware_d vs irqware_c lookup & CDF cost\n"
         "  --help                         Show this help message\n",
@@ -203,6 +205,16 @@ Config parse_args(int argc, char** argv) {
             cfg.out_dir = need_val("--out_dir");
         } else if (arg == "--tag") {
             cfg.tag = need_val("--tag");
+        } else if (arg == "--iters_per_us") {
+            const char* val = need_val("--iters_per_us");
+            char* end = nullptr;
+            errno = 0;
+            double v = std::strtod(val, &end);
+            if (errno != 0 || end == val || *end != '\0' || !std::isfinite(v) || v < 0.0) {
+                std::fprintf(stderr, "FATAL: invalid double for --iters_per_us: '%s'\n", val);
+                std::exit(1);
+            }
+            cfg.iters_per_us_override = v;
         } else if (arg == "--calibrate-cpark") {
             cfg.calibrate_cpark = true;
         } else if (arg == "--bench-overhead") {
@@ -541,10 +553,11 @@ int run_bench_overhead(const Config& cfg) {
     const uint64_t cpark_ns = static_cast<uint64_t>(cfg.cpark_us) * 1000ULL;
 
     exp_ctrl::PolicyDoubleBuffer policy;
-    policy.init_defaults(20000ULL);
+    policy.init_defaults(20000ULL, cpark_ns);
     {
         uint32_t next_idx = 0;
         auto& tbl = policy.inactive_slot(next_idx);
+        tbl.cpark_ns = cpark_ns;
         for (int c = 0; c < 4; ++c) {
             tbl.budget_normal_disc[c] = 20000ULL;
             tbl.budget_in_irq_disc[c] = 0ULL;
@@ -685,7 +698,8 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     const size_t reserve_cap = std::min(est_iters_per_core, kMaxSamplesPerCore);
 
     exp_ctrl::PolicyDoubleBuffer policy;
-    policy.init_defaults(static_cast<uint64_t>(std::max(1, cfg.cs_us)) * 1000ULL);
+    policy.init_defaults(static_cast<uint64_t>(std::max(1, cfg.cs_us)) * 1000ULL,
+                         static_cast<uint64_t>(cfg.cpark_us) * 1000ULL);
 
     exp_lock::LockContext lock_ctx{};
     lock_ctx.irq_map = bpf.irq_map();
@@ -980,6 +994,16 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     // Capture eBPF start snapshots strictly at warmup -> measure transition (SPEC v4 §3.2).
     irq_cpu_stats cpu0_irq_start{};
     uint64_t fg_preempt_start = 0;
+    if (cfg.cs_us > 0) {
+        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
+        const double drift_pct =
+            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
+        if (drift_pct > 20.0) {
+            std::fprintf(stderr,
+                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
+                         cfg.cs_us, cpu1_p50_us, drift_pct);
+        }
+    }
     if (bpf.active()) {
         cpu0_irq_start = exp_ctrl::ControlPlane::read_stats_snapshot(bpf.irq_map()[0]);
         fg_preempt_start = bpf.fg_map()->total_preempt_events;
@@ -1011,6 +1035,16 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     // Capture eBPF end snapshots strictly at measure -> stop transition.
     irq_cpu_stats cpu0_irq_end{};
     uint64_t fg_preempt_end = 0;
+    if (cfg.cs_us > 0) {
+        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
+        const double drift_pct =
+            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
+        if (drift_pct > 20.0) {
+            std::fprintf(stderr,
+                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
+                         cfg.cs_us, cpu1_p50_us, drift_pct);
+        }
+    }
     if (bpf.active()) {
         cpu0_irq_end = exp_ctrl::ControlPlane::read_stats_snapshot(bpf.irq_map()[0]);
         fg_preempt_end = bpf.fg_map()->total_preempt_events;
@@ -1121,6 +1155,16 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     uint64_t cpu0_ksoftirqd_cnt = 0;
     uint64_t fg_preempt_events = 0;
 
+    if (cfg.cs_us > 0) {
+        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
+        const double drift_pct =
+            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
+        if (drift_pct > 20.0) {
+            std::fprintf(stderr,
+                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
+                         cfg.cs_us, cpu1_p50_us, drift_pct);
+        }
+    }
     if (bpf.active()) {
         cpu0_softirq_ns = (cpu0_irq_end.softirq_total_ns >= cpu0_irq_start.softirq_total_ns)
                               ? (cpu0_irq_end.softirq_total_ns - cpu0_irq_start.softirq_total_ns)
@@ -1337,6 +1381,16 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
                     static_cast<unsigned long long>(fifo_res.bursts), avg_burst_us);
     }
     std::printf("\n");
+    if (cfg.cs_us > 0) {
+        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
+        const double drift_pct =
+            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
+        if (drift_pct > 20.0) {
+            std::fprintf(stderr,
+                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
+                         cfg.cs_us, cpu1_p50_us, drift_pct);
+        }
+    }
     if (bpf.active()) {
         const double softirq_pct = 100.0 * static_cast<double>(cpu0_softirq_ns) / elapsed_ns;
         const double mean_d_us = (cpu0_softirq_cnt > 0)
@@ -1393,18 +1447,20 @@ int main(int argc, char** argv) {
         bpf.open_and_attach(cfg.bpf_obj);
     }
 
-    // SPEC v4 §3.1: Calibrate fixed-iteration CPU loop single-threaded on CPU 0 before spawning workers.
-    exp_util::pin_and_set_policy(0, SCHED_OTHER, 0);
-    double iters_per_us = exp_util::calibrate_iters_per_us();
-    std::printf("[calibration] CPU 0 iters_per_us=%.3f (cs_us=%d -> %llu iters, non_cs_us=%d -> %llu iters)\n",
+    // Pin main thread to quiet IRQ-free CPU 4 (kMainCpu) BEFORE calibration so veth SoftIRQs
+    // targeting CPU 0 can NEVER contaminate CLOCK_THREAD_CPUTIME_ID calibration.
+    exp_util::pin_and_set_policy(kMainCpu, SCHED_OTHER, 0);
+    double iters_per_us = (cfg.iters_per_us_override > 0.0)
+                              ? cfg.iters_per_us_override
+                              : exp_util::calibrate_iters_per_us();
+    std::printf("[calibration] CPU %d iters_per_us=%.3f (%s; cs_us=%d -> %llu iters, non_cs_us=%d -> %llu iters)\n",
+                kMainCpu,
                 iters_per_us,
+                (cfg.iters_per_us_override > 0.0) ? "fixed" : "auto",
                 cfg.cs_us,
                 static_cast<unsigned long long>(std::llround(iters_per_us * cfg.cs_us)),
                 cfg.non_cs_us,
                 static_cast<unsigned long long>(std::llround(iters_per_us * cfg.non_cs_us)));
-
-    // Move main thread + Control Plane to CPU 4 (SPEC v4 §2) before launching any worker threads.
-    exp_util::pin_and_set_policy(kMainCpu, SCHED_OTHER, 0);
 
     if (cfg.lock_name == "ttas") {
         run_benchmark<exp_lock::TtasLock>(cfg, iters_per_us, bpf);
