@@ -589,14 +589,23 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
     ax.set_title(f"(c) Wait P99 Across CS Lengths ({target_cond.capitalize()} IRQ)")
     ax.legend(frameon=True)
 
+    # Bottom-right: Waiter vol_csw rate (L1..L3 parks/sec, normalized by run duration)
     ax = axes[1, 1]
     if pc_df is not None and not pc_df.empty:
         waiters = pc_df[pc_df["core"].isin([1, 2, 3])].groupby("tag")["vol_csw"].sum().reset_index()
         merged = s_main.merge(waiters, on="tag", how="left")
+        # Normalize parks by actual measurement duration (Exp 2=5s vs Exp 3=3s in standard preset)
+        def infer_dur_s(row) -> float:
+            # Prefer exact duration if present in meta/samples; fallback to preset defaults
+            return 3.0 if int(row["exp"]) == 3 else 5.0
+        merged["parks_per_s"] = merged.apply(
+            lambda r: float(r["vol_csw"]) / max(1.0, infer_dur_s(r)) if pd.notna(r["vol_csw"]) else 0.0,
+            axis=1,
+        )
         for li, lk in enumerate(("irqware_d", "irqware_c")):
             meds, lo, hi = [], [], []
             for cond in main_conds:
-                m, l_e, h_e = med_iqr(merged[(merged["cond"] == cond) & (merged["lock"] == lk)]["vol_csw"])
+                m, l_e, h_e = med_iqr(merged[(merged["cond"] == cond) & (merged["lock"] == lk)]["parks_per_s"])
                 meds.append(m)
                 lo.append(l_e)
                 hi.append(h_e)
@@ -604,8 +613,8 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
                    label=LOCK_LABELS[lk], color=LOCK_COLORS[lk])
         ax.set_xticks(x)
         ax.set_xticklabels([c.capitalize() for c in main_conds])
-        ax.set_ylabel("Total Waiter Parks (L1..L3 vol_csw)")
-        ax.set_title(f"(d) Voluntary Parks (L1..L3) @ cs={cs_main}µs")
+        ax.set_ylabel("Waiter Park Rate (L1..L3 parks/s)")
+        ax.set_title(f"(d) Voluntary Park Rate (L1..L3) @ cs={cs_main}µs")
         ax.legend(frameon=True)
     else:
         ax.set_visible(False)
@@ -760,6 +769,186 @@ def plot_fig6_pareto_frontier(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> 
     return True
 
 
+def plot_fig7_envelope_timeseries(df: pd.DataFrame, in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
+    """Exp 5 Time-Series: Ground-truth stochastic envelope K(t) vs CPU 0 SoftIRQ & Policy Tracking."""
+    sub = df[df["exp"] == 5].copy()
+    if sub.empty:
+        print("[skip] fig7_envelope_timeseries.png (no Exp 5 rows)")
+        return False
+
+    sc_order = [s for s in ("envmixed", "envstorm", "envmicro") if s in sub["cond"].unique()]
+    if not sc_order:
+        sc_order = sorted(sub["cond"].dropna().unique().tolist())
+    sc = sc_order[0]
+    sc_sub = sub[(sub["cond"] == sc) & (sub["rep"] == 1)]
+    if sc_sub.empty:
+        sc_sub = sub[sub["cond"] == sc]
+
+    cpark_us = float(meta.get("cpark_used_us", 18.0))
+    cs_exp5 = int(sc_sub["cs_us"].mode().iloc[0])
+
+    fig, axes = plt.subplots(3, 1, figsize=(12.2, 8.8), sharex=True)
+
+    # Row 1: Ground-truth Envelope K(t) + CPU 0 SoftIRQ Pressure (%)
+    c_rows = sc_sub[sc_sub["lock"] == "irqware_c"]
+    env_df = None
+    if not c_rows.empty:
+        c_tag = c_rows.iloc[0]["tag"]
+        ep = in_dir / f"{c_tag}_env_trace.csv"
+        if ep.exists():
+            env_df = pd.read_csv(ep)
+            axes[0].fill_between(env_df["time_ms"], 0, env_df["k_sent"], color="#fdae6b", alpha=0.45,
+                                 label="Ground-Truth Envelope Burst K(t) (pkts)")
+            axes[0].plot(env_df["time_ms"], env_df["k_sent"], color="#d94801", linewidth=1.2)
+            axes[0].set_ylabel("Envelope Burst K (pkts)", color="#d94801")
+
+    ax0r = axes[0].twinx() if env_df is not None else axes[0]
+    ax1r = axes[1].twinx()
+
+    for lk, col in (("irqware_d", LOCK_COLORS["irqware_d"]), ("irqware_c", LOCK_COLORS["irqware_c"])):
+        rows = sc_sub[sc_sub["lock"] == lk]
+        if rows.empty:
+            continue
+        cp = in_dir / f"{rows.iloc[0]['tag']}_ctrl_trace.csv"
+        if not cp.exists():
+            continue
+        cdf = pd.read_csv(cp)
+        if lk == "irqware_c":
+            ax0r.plot(cdf["time_ms"], cdf["cpu0_irq_pressure"] * 100.0, color="#2c3e50",
+                      linewidth=1.3, alpha=0.88, label="CPU 0 IRQ Pressure (%)")
+            ax0r.set_ylabel("CPU 0 IRQ Pressure (%)", color="#2c3e50")
+            if env_df is not None:
+                ax0r.grid(False)
+            axes[1].plot(cdf["time_ms"], cdf["tau_base_us"], color=col, linewidth=1.7,
+                         label="IRQware-C tau_base (µs)")
+            ax1r.plot(cdf["time_ms"], cdf["in_irq_budget_or_exp_us"], color="#8c2d04", linestyle=":",
+                      linewidth=1.5, alpha=0.9, label="IRQware-C EWMA exp_D (µs, right)")
+        else:
+            axes[1].plot(cdf["time_ms"], cdf["tau_base_us"], color=col, linestyle="--", alpha=0.65,
+                         linewidth=1.3, label="IRQware-D tau_base (µs)")
+            axes[1].plot(cdf["time_ms"], cdf["in_irq_budget_or_exp_us"], color=col, linewidth=1.8,
+                         label="IRQware-D in-IRQ budget (µs)")
+
+    axes[0].set_title(f"(a) Stochastic Aperiodic Envelope Waveform K(t) & CPU 0 SoftIRQ Pressure ({sc}, cs={cs_exp5}µs)")
+    h0a, l0a = axes[0].get_legend_handles_labels()
+    h0b, l0b = (ax0r.get_legend_handles_labels() if ax0r is not axes[0] else ([], []))
+    axes[0].legend(h0a + h0b, l0a + l0b, loc="upper right", frameon=True, fontsize=8.2)
+
+    ax1r.axhline(cpark_us, color="#c0392b", linestyle="-.", linewidth=1.0, alpha=0.75, label=f"C_park={cpark_us:.0f}µs")
+    ax1r.set_ylabel("IRQware-C EWMA exp_D (µs)", color="#8c2d04")
+    ax1r.grid(False)
+    axes[1].set_ylabel("Spin Budget (µs)")
+    axes[1].set_title("(b) Real-Time Policy Tracking Across Random Width / Height / Frequency Envelopes")
+    h1, l1 = axes[1].get_legend_handles_labels()
+    h2, l2 = ax1r.get_legend_handles_labels()
+    axes[1].legend(h1 + h2, l1 + l2, ncol=2, loc="upper right", frameon=True, fontsize=8.0)
+
+    # Row 3: Rolling 250ms Wait P99
+    for lk in ("ttas", "flexguard", "irqware_d", "irqware_c"):
+        rows = sc_sub[sc_sub["lock"] == lk]
+        if rows.empty:
+            continue
+        sp = in_dir / f"{rows.iloc[0]['tag']}_samples.csv"
+        if not sp.exists():
+            continue
+        sdf = pd.read_csv(sp)
+        sdf["bin_ms"] = (sdf["timestamp_ns"] // 250_000_000) * 250 + 125
+        grp = sdf.groupby("bin_ms")["lock_wait_ns"].quantile(0.99) / 1000.0
+        axes[2].plot(grp.index, grp.values, label=LOCK_LABELS[lk], color=LOCK_COLORS[lk], linewidth=1.7)
+
+    axes[2].set_xlabel("Elapsed Measurement Time (ms)")
+    axes[2].set_ylabel("Rolling Wait P99 (µs)")
+    axes[2].set_title("(c) Rolling 250 ms Lock Wait P99 Under Identical Seeded Random Envelope")
+    axes[2].legend(ncol=4, frameon=True)
+
+    fig.suptitle(f"Fig 7. Exp 5 — Stochastic Random Envelope Tracking ({sc}, Seed-Matched Across Locks)", y=1.01)
+    fig.tight_layout()
+    out = fig_dir / "fig7_envelope_timeseries.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_fig8_envelope_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
+    """Exp 5 7-Lock Comparison & Pareto Space across Stochastic Envelope Scenarios."""
+    sub = df[df["exp"] == 5].copy()
+    if sub.empty:
+        print("[skip] fig8_envelope_7locks.png (no Exp 5 rows)")
+        return False
+
+    sc_order = [s for s in ("envmixed", "envmicro", "envstorm") if s in sub["cond"].unique()]
+    if not sc_order:
+        sc_order = sorted(sub["cond"].dropna().unique().tolist())
+    sc_labels = {
+        "envmixed": "Mixed\n(50-450ms, K=25..320)",
+        "envmicro": "Micro-Spikes\n(25-140ms, K=40..280)",
+        "envstorm": "Storms\n(150-700ms, K=80..380)",
+    }
+    locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
+    cs_exp5 = int(sub["cs_us"].mode().iloc[0])
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.8))
+    x = np.arange(len(sc_order))
+    w = 0.80 / max(1, len(locks))
+
+    def grouped(ax, col: str, scale: float, ylabel: str, title: str, logy: bool = False):
+        for li, lk in enumerate(locks):
+            meds, lo, hi = [], [], []
+            for sc in sc_order:
+                m, l_e, h_e = med_iqr(sub[(sub["cond"] == sc) & (sub["lock"] == lk)][col] * scale)
+                meds.append(m)
+                lo.append(l_e)
+                hi.append(h_e)
+            offset = (li - (len(locks) - 1) / 2.0) * w
+            ax.bar(x + offset, meds, w, yerr=[lo, hi], capsize=2,
+                   label=LOCK_LABELS.get(lk, lk), color=LOCK_COLORS.get(lk, "#555"),
+                   edgecolor="white", linewidth=0.4)
+        ax.set_xticks(x)
+        ax.set_xticklabels([sc_labels.get(s, s) for s in sc_order], fontsize=8.8)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        if logy:
+            ax.set_yscale("log")
+
+    grouped(axes[0, 0], "total_lock_ops_s", 1e-3, "Lock Throughput (k ops/s)", f"(a) Lock Throughput Under Random Envelopes (cs={cs_exp5}µs)")
+    axes[0, 0].legend(ncol=2, frameon=True, loc="lower left", fontsize=8.0)
+
+    grouped(axes[0, 1], "avg_bg_cpu_pct", 1.0, "Avg BG Worker CPU (%)", "(b) Background Worker Preservation (TTAS/FlexGuard = 0%)")
+
+    grouped(axes[1, 0], "p99_wait_ns", 1e-3, "Lock Wait P99 (µs)", "(c) Lock Wait Tail Latency P99", logy=True)
+
+    # (d) Envelope Pareto Scatter
+    ax = axes[1, 1]
+    agg = sub.groupby(["cond", "lock"])[["total_lock_ops_s", "avg_bg_cpu_pct"]].median().reset_index()
+    for lk in locks:
+        pts = agg[agg["lock"] == lk]
+        if pts.empty:
+            continue
+        sz = 110 if lk in ("irqware_d", "irqware_c") else 65
+        ax.scatter(pts["total_lock_ops_s"] / 1e3, pts["avg_bg_cpu_pct"],
+                   s=sz, color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk],
+                   edgecolors="black" if lk in ("irqware_d", "irqware_c") else "white",
+                   linewidths=0.7, label=LOCK_LABELS[lk])
+    mask = pareto_mask_max_max(agg["total_lock_ops_s"].to_numpy(), agg["avg_bg_cpu_pct"].to_numpy())
+    front = agg[mask].sort_values("total_lock_ops_s")
+    if len(front) >= 2:
+        ax.plot(front["total_lock_ops_s"] / 1e3, front["avg_bg_cpu_pct"],
+                color="#111111", linestyle="--", linewidth=1.6, label="Pareto Frontier")
+    ax.set_xlabel("Lock Throughput (k ops/s)")
+    ax.set_ylabel("Avg BG Worker CPU (%)")
+    ax.set_title("(d) Random Envelope Pareto Space (Throughput vs BG CPU)")
+    ax.legend(ncol=2, frameon=True, loc="best", fontsize=8.0)
+
+    fig.suptitle(f"Fig 8. Exp 5 — 7-Lock Comparison Under Aperiodic Random Envelopes (cs={cs_exp5}µs, 3 Seeds)", y=1.01)
+    fig.tight_layout()
+    out = fig_dir / "fig8_envelope_7locks.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate Gate 3 publication figures (fig0..fig6 + Pareto)")
     parser.add_argument("--in_dir", type=str, default="results/try02")
@@ -815,6 +1004,10 @@ def main() -> int:
     if plot_fig5_ablation(df, pc_df, fig_dir, main_cs):
         generated += 1
     if plot_fig6_pareto_frontier(df, fig_dir, main_cs):
+        generated += 1
+    if plot_fig7_envelope_timeseries(df, in_dir, fig_dir, meta):
+        generated += 1
+    if plot_fig8_envelope_7locks(df, fig_dir):
         generated += 1
 
     print(f"\n[plot] Generated {generated} figure(s) in {fig_dir}/")

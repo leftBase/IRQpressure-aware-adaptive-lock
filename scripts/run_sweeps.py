@@ -3,13 +3,14 @@
 Gate 3 Automated Experimental Sweep Orchestrator (SPEC v5: Exp 0..4 + Dense 2D Pareto Grid).
 
 Presets:
-  --preset quick     (~2.5 min) : duration=2s, reps=1, smoke test across Exp 0..4 + Pareto
+  --preset quick     (~2.5 min) : duration=2s, reps=1, smoke test across Exp 0..5 + Pareto
   --preset standard  (~28 min)  : Exp 1/2 (dur=5s, reps=3) + Exp 3 dense 6x7 Pareto grid (dur=3s, reps=1) + Exp 4
   --preset pareto    (~19 min)  : Dense 6 cs_us x 7 burst regimes (42 cells x 5 locks, dur=3s, reps=2)
-  --preset full      (~55 min)  : Full publication dataset (dur=5s, reps=3 across all 42 cells + Exp 1/2/4)
+  --preset envelope  (~12 min)  : Exp 0 + Exp 5 realistic aperiodic random-envelope suite (3 scenarios x 7 locks x 3 seeds)
+  --preset full      (~65 min)  : Full publication dataset (Exp 0..5)
 
 Partial re-runs (overwrites only matching tags without wiping other runs):
-  --only-exp <0|1|2|3|4>
+  --only-exp <0|1|2|3|4|5>
   --only-lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c>
 
 Usage (inside Ubuntu VM as root):
@@ -38,6 +39,34 @@ CORE_5_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
 QUICK_4_LOCKS = ["ttas", "flexguard", "irqware_d", "irqware_c"]
 
 BURST_ORDER = ["none", "light", "short", "med", "boundary", "heavy", "extreme"]
+
+# Realistic Aperiodic Random Envelope Scenarios for Exp 5 (all calibrated below ksoftirqd threshold)
+ENVELOPE_SCENARIOS: Dict[str, Dict] = {
+    "envmixed": {
+        "k_min": 25, "k_max": 320,
+        "w_min": 50, "w_max": 450,
+        "q_min": 60, "q_max": 450,
+        "gap_peak": 500, "gap_edge": 1400,
+        "bg_k": 4, "bg_gap": 2500,
+        "seed_base": 42,
+    },
+    "envmicro": {
+        "k_min": 40, "k_max": 280,
+        "w_min": 25, "w_max": 140,
+        "q_min": 30, "q_max": 180,
+        "gap_peak": 450, "gap_edge": 1200,
+        "bg_k": 0, "bg_gap": 2500,
+        "seed_base": 142,
+    },
+    "envstorm": {
+        "k_min": 80, "k_max": 380,
+        "w_min": 150, "w_max": 700,
+        "q_min": 150, "q_max": 800,
+        "gap_peak": 450, "gap_edge": 1300,
+        "bg_k": 6, "bg_gap": 2500,
+        "seed_base": 242,
+    },
+}
 
 
 def parse_pair(spec: str, flag: str) -> Tuple[int, int]:
@@ -142,7 +171,15 @@ class VethTrafficManager:
                 pass
             self.sender_proc = None
 
-    def start_sender(self, burst_pkts: int, gap_us: int, step_sec: int = 0, warmup_ms: int = 0) -> None:
+    def start_sender(
+        self,
+        burst_pkts: int,
+        gap_us: int,
+        step_sec: int = 0,
+        warmup_ms: int = 0,
+        env_cfg: Optional[Dict] = None,
+        env_log: Optional[Path] = None,
+    ) -> None:
         self.ensure_up()
         self.stop_sender()
         cmd = [
@@ -155,10 +192,28 @@ class VethTrafficManager:
             "--cpu", "5",
             "--quiet",
         ]
-        if step_sec > 0:
+        if env_cfg is not None:
+            cmd.extend([
+                "--envelope",
+                "--warmup_ms", str(warmup_ms),
+                "--seed", str(env_cfg["seed"]),
+                "--env_k_min", str(env_cfg["k_min"]),
+                "--env_k_max", str(env_cfg["k_max"]),
+                "--env_width_min_ms", str(env_cfg["w_min"]),
+                "--env_width_max_ms", str(env_cfg["w_max"]),
+                "--env_quiet_min_ms", str(env_cfg["q_min"]),
+                "--env_quiet_max_ms", str(env_cfg["q_max"]),
+                "--env_gap_peak_us", str(env_cfg["gap_peak"]),
+                "--env_gap_edge_us", str(env_cfg["gap_edge"]),
+                "--env_bg_k", str(env_cfg["bg_k"]),
+                "--env_bg_gap_us", str(env_cfg["bg_gap"]),
+            ])
+            if env_log is not None:
+                cmd.extend(["--env_log", str(env_log)])
+        elif step_sec > 0:
             cmd.extend(["--step_sec", str(step_sec), "--warmup_ms", str(warmup_ms)])
         self.sender_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.25 if step_sec == 0 else 0.05)
+        time.sleep(0.25 if (step_sec == 0 and env_cfg is None) else 0.05)
 
     def teardown(self) -> None:
         self.stop_sender()
@@ -271,43 +326,68 @@ def build_sweep_plan(
     if preset == "quick":
         dur, warmup_ms, reps, exp4_dur = 2, 300, 1, 8
         exp3_dur, exp3_reps = 2, 1
+        exp5_dur, exp5_reps = 6, 1
         exp1_conds = ["paced", "heavy"]
         exp2_conds = ["none", "short", "heavy", "fifo99"]
         exp2_locks = QUICK_4_LOCKS
         exp3_cs_list = sorted(set([5, main_cs_us, 25]))
         exp3_bursts = ["none", "short", "heavy"]
         exp3_locks = QUICK_4_LOCKS
-        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
+        exp5_scenarios = ["envmixed"]
+        exp5_locks = QUICK_4_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = True, True, True, True, True
     elif preset == "pareto":
         dur, warmup_ms, reps, exp4_dur = 3, 400, 2, 12
         exp3_dur, exp3_reps = 3, 2
+        exp5_dur, exp5_reps = 10, 1
         exp1_conds = []
         exp2_conds = []
         exp2_locks = CORE_5_LOCKS
         exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
         exp3_bursts = BURST_ORDER
         exp3_locks = CORE_5_LOCKS
-        include_exp1, include_exp2, include_exp3, include_exp4 = False, False, True, False
+        exp5_scenarios = []
+        exp5_locks = ALL_7_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, True, False, False
+    elif preset == "envelope":
+        dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
+        exp3_dur, exp3_reps = 3, 1
+        exp5_dur, exp5_reps = 10, 3
+        exp1_conds = []
+        exp2_conds = []
+        exp2_locks = ALL_7_LOCKS
+        exp3_cs_list = []
+        exp3_bursts = []
+        exp3_locks = CORE_5_LOCKS
+        exp5_scenarios = ["envmixed", "envmicro", "envstorm"]
+        exp5_locks = ALL_7_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, False, False, True
     elif preset == "standard":
         dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
         exp3_dur, exp3_reps = 3, 1
+        exp5_dur, exp5_reps = 10, 3
         exp1_conds = ["paced", "med", "heavy"]
         exp2_conds = ["none", "light", "short", "med", "boundary", "heavy", "fifo99"]
         exp2_locks = ALL_7_LOCKS
         exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
         exp3_bursts = BURST_ORDER
         exp3_locks = CORE_5_LOCKS
-        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
+        exp5_scenarios = ["envmixed", "envmicro", "envstorm"]
+        exp5_locks = ALL_7_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = True, True, True, True, False
     else:  # full
         dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
         exp3_dur, exp3_reps = 5, 3
+        exp5_dur, exp5_reps = 10, 3
         exp1_conds = ["paced", "med", "heavy"]
         exp2_conds = ["none", "light", "short", "med", "boundary", "heavy", "extreme", "fifo99"]
         exp2_locks = ALL_7_LOCKS
         exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
         exp3_bursts = BURST_ORDER
         exp3_locks = CORE_5_LOCKS
-        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
+        exp5_scenarios = ["envmixed", "envmicro", "envstorm"]
+        exp5_locks = ALL_7_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = True, True, True, True, True
 
     jobs: List[Dict] = []
 
@@ -377,15 +457,34 @@ def build_sweep_plan(
                     "tag": f"exp4_step_cs{main_cs_us}_{lock}_r{rep}",
                 })
 
+    # Exp 5: Realistic Aperiodic Random Envelope Suite (width, peak, frequency all stochastic; same seed across locks!)
+    if (include_exp5 or only_exp == 5) and only_exp in (None, 5):
+        scenarios = exp5_scenarios if exp5_scenarios else ["envmixed", "envmicro", "envstorm"]
+        for sc_name in scenarios:
+            sc = ENVELOPE_SCENARIOS[sc_name]
+            for rep in range(1, exp5_reps + 1):
+                seed = sc["seed_base"] + (rep - 1)
+                for lock in exp5_locks:
+                    env_cfg = dict(sc)
+                    env_cfg["seed"] = seed
+                    jobs.append({
+                        "exp": 5, "cond": sc_name, "lock": lock, "mode": "veth",
+                        "cs_us": main_cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp5_dur,
+                        "burst_pkts": sc["k_max"], "gap_us": sc["gap_peak"], "step_sec": 0, "rep": rep,
+                        "env_cfg": env_cfg,
+                        "record_env_log": (rep == 1 and lock == "irqware_c"),
+                        "tag": f"exp5_{sc_name}_cs{main_cs_us}_{lock}_r{rep}",
+                    })
+
     if only_lock is not None:
         jobs = [j for j in jobs if j["lock"] == only_lock]
     return jobs
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gate 3 Experimental Sweep Orchestrator (SPEC v5 + Dense Pareto)")
-    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "full"], default="quick")
-    parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4], default=None)
+    parser = argparse.ArgumentParser(description="Gate 3/4 Experimental Sweep Orchestrator (Exp 0..5 + Pareto + Envelope)")
+    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "envelope", "full"], default="quick")
+    parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4, 5], default=None)
     parser.add_argument("--only-lock", choices=ALL_7_LOCKS, default=None)
     parser.add_argument("--cpark_us", type=int, default=None, help="Override calibrated C_park in us (default: auto from Exp 0)")
     parser.add_argument("--main_cs_us", type=int, default=12, help="Main cs_us for Exp 1/2/4 (default: 12us < C_park=18us)")
@@ -475,6 +574,7 @@ def main() -> int:
         "cs_grid": cs_grid,
         "profiles": {k: list(v) for k, v in profiles.items()},
         "exp1_profiles": {k: list(v) for k, v in exp1_profiles.items()},
+        "envelope_scenarios": ENVELOPE_SCENARIOS,
         "updated_epoch": time.time(),
     })
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
@@ -489,7 +589,18 @@ def main() -> int:
     for idx, j in enumerate(jobs, 1):
         print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us dur={j['dur']}s) ---")
         if j["mode"] == "veth":
-            if j["step_sec"] > 0:
+            if j.get("env_cfg") is not None:
+                # Exp 5: restart seeded random envelope fresh per run so all locks face the EXACT same waveform.
+                env_log_path = (out_dir / f"{j['tag']}_env_trace.csv") if j.get("record_env_log") else None
+                veth.start_sender(
+                    j["burst_pkts"],
+                    j["gap_us"],
+                    warmup_ms=j["warmup_ms"] + 220,
+                    env_cfg=j["env_cfg"],
+                    env_log=env_log_path,
+                )
+                active_sender_cfg = None
+            elif j["step_sec"] > 0:
                 # Exp 4: restart sender fresh per run so ON/OFF step timer aligns with bench measure phase.
                 # Add ~220ms to sender warmup_ms to cover CPU 4 calibration (~200ms) before bench warmup starts.
                 veth.start_sender(j["burst_pkts"], j["gap_us"], step_sec=j["step_sec"], warmup_ms=j["warmup_ms"] + 220)
@@ -518,7 +629,7 @@ def main() -> int:
             burst_param=j["burst_pkts"],
         )
 
-        if j["step_sec"] > 0:
+        if j["step_sec"] > 0 or j.get("env_cfg") is not None:
             veth.stop_sender()
 
     veth.teardown()

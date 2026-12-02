@@ -1,0 +1,98 @@
+{
+  "cpark_median_us": 17.838,
+  "cpark_mean_us": 20.587,
+  "cpark_p99_us": 47.469,
+  "cpark_used_us": 18,
+  "preset": "envelope",
+  "main_cs_us": 12,
+  "cs_grid": [
+    3,
+    8,
+    12,
+    16,
+    25,
+    60
+  ],
+  "profiles": {
+    "light": [
+      10,
+      400
+    ],
+    "short": [
+      25,
+      300
+    ],
+    "med": [
+      75,
+      450
+    ],
+    "boundary": [
+      150,
+      600
+    ],
+    "heavy": [
+      300,
+      1200
+    ],
+    "extreme": [
+      450,
+      1400
+    ]
+  },
+  "exp1_profiles": {
+    "paced": [
+      15,
+      100
+    ],
+    "med": [
+      60,
+      400
+    ],
+    "heavy": [
+      240,
+      1600
+    ]
+  },
+  "envelope_scenarios": {
+    "envmixed": {
+      "k_min": 25,
+      "k_max": 320,
+      "w_min": 50,
+      "w_max": 450,
+      "q_min": 60,
+      "q_max": 450,
+      "gap_peak": 500,
+      "gap_edge": 1400,
+      "bg_k": 4,
+      "bg_gap": 2500,
+      "seed_base": 42
+    },
+    "envmicro": {
+      "k_min": 40,
+      "k_max": 280,
+      "w_min": 25,
+      "w_max": 140,
+      "q_min": 30,
+      "q_max": 180,
+      "gap_peak": 450,
+      "gap_edge": 1200,
+      "bg_k": 0,
+      "bg_gap": 2500,
+      "seed_base": 142
+    },
+    "envstorm": {
+      "k_min": 80,
+      "k_max": 380,
+      "w_min": 150,
+      "w_max": 700,
+      "q_min": 150,
+      "q_max": 800,
+      "gap_peak": 450,
+      "gap_edge": 1300,
+      "bg_k": 6,
+      "bg_gap": 2500,
+      "seed_base": 242
+    }
+  },
+  "updated_epoch": 1796226468.8169987
+}
