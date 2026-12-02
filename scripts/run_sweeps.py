@@ -388,6 +388,22 @@ def build_sweep_plan(
         exp5_scenarios = ["envmixed", "envmicro", "envstorm", "envbimodal"]
         exp5_locks = ALL_7_LOCKS
         include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, False, False, True
+    elif preset == "slides":
+        # Compact presentation suite (~9 min): feeds all 4 slide figures directly
+        #   Exp 0 (overhead) + Exp 2 (controlled, no generator) + Exp 4 (step) + Exp 5 (envelope generator)
+        dur, warmup_ms, reps, exp4_dur = 4, 400, 2, 12
+        exp3_dur, exp3_reps = 3, 1
+        exp5_dur, exp5_reps = 8, 2
+        exp1_conds = []
+        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_locks = CORE_5_LOCKS
+        exp3_cs_list = []
+        exp3_bursts = []
+        exp3_locks = CORE_5_LOCKS
+        exp5_scenarios = ["envmixed", "envbimodal", "envstorm"]
+        exp5_locks = CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, True, False, True, True
+        include_exp6 = False
     elif preset == "gate4":
         # Dedicated Gate 4 suite (~16 min): Exp 0 (3-way) + Exp 2 core + Exp 4 step + Exp 5 (incl. envbimodal)
         dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
@@ -500,7 +516,7 @@ def build_sweep_plan(
     if include_exp4 and only_exp in (None, 4):
         k_heavy, gap_heavy = profiles["heavy"]
         exp4_locks = QUICK_4_LOCKS if preset == "quick" else CORE_5_LOCKS
-        exp4_reps = 1 if preset in ("quick", "standard") else min(reps, 3)
+        exp4_reps = 1 if preset in ("quick", "slides", "standard") else min(reps, 3)
         for lock in exp4_locks:
             for rep in range(1, exp4_reps + 1):
                 jobs.append({
@@ -585,7 +601,7 @@ def build_sweep_plan(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gate 3/4 Experimental Sweep Orchestrator (Exp 0..6 + Pareto + Envelope + Adversarial)")
-    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "envelope", "gate4", "adversarial", "full"], default="quick")
+    parser.add_argument("--preset", choices=["quick", "slides", "standard", "pareto", "envelope", "gate4", "adversarial", "full"], default="slides")
     parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4, 5, 6], default=None)
     parser.add_argument("--only-lock", choices=ALL_7_LOCKS, default=None)
     parser.add_argument("--cpark_us", type=int, default=None, help="Override calibrated C_park in us (default: auto from Exp 0)")
