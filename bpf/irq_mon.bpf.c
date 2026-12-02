@@ -118,8 +118,11 @@ int handle_irq_entry(struct tp_irq_handler_entry *ctx)
     if (!st)
         return 0;
 
-    st->hardirq_start_ns = bpf_ktime_get_ns();
-    __sync_fetch_and_or(&st->in_irq_mask, IRQ_MASK_HARDIRQ);
+    exp_u32 prev_depth = __sync_fetch_and_add(&st->hardirq_depth, 1);
+    if (prev_depth == 0) {
+        st->hardirq_start_ns = bpf_ktime_get_ns();
+        __sync_fetch_and_or(&st->in_irq_mask, IRQ_MASK_HARDIRQ);
+    }
     return 0;
 }
 
@@ -131,15 +134,25 @@ int handle_irq_exit(struct tp_irq_handler_exit *ctx)
     if (!st)
         return 0;
 
-    exp_u64 now = bpf_ktime_get_ns();
-    exp_u64 start = st->hardirq_start_ns;
-    /* Clear mask BEFORE zeroing start_ns so A-2 double-check observes exit cleanly. */
-    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_HARDIRQ);
-    st->hardirq_start_ns = 0;
-    if (start > 0 && now > start) {
-        st->hardirq_total_ns += (now - start);
+    if (st->hardirq_depth == 0) {
+        /* Attached mid-IRQ before matching entry; keep state clean without underflow. */
+        __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_HARDIRQ);
+        st->hardirq_start_ns = 0;
+        return 0;
     }
-    st->hardirq_cnt += 1;
+
+    exp_u32 new_depth = __sync_sub_and_fetch(&st->hardirq_depth, 1);
+    if (new_depth == 0) {
+        exp_u64 now = bpf_ktime_get_ns();
+        exp_u64 start = st->hardirq_start_ns;
+        /* Clear mask BEFORE zeroing start_ns so A-2 double-check observes exit cleanly. */
+        __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_HARDIRQ);
+        st->hardirq_start_ns = 0;
+        if (start > 0 && now > start) {
+            st->hardirq_total_ns += (now - start);
+        }
+        st->hardirq_cnt += 1;
+    }
     return 0;
 }
 
@@ -150,9 +163,12 @@ int handle_softirq_entry(struct tp_softirq *ctx)
     if (!st)
         return 0;
 
+    exp_u32 prev_depth = __sync_fetch_and_add(&st->softirq_depth, 1);
     st->cur_softirq_vec = ctx->vec;
-    st->softirq_start_ns = bpf_ktime_get_ns();
-    __sync_fetch_and_or(&st->in_irq_mask, IRQ_MASK_SOFTIRQ);
+    if (prev_depth == 0) {
+        st->softirq_start_ns = bpf_ktime_get_ns();
+        __sync_fetch_and_or(&st->in_irq_mask, IRQ_MASK_SOFTIRQ);
+    }
     return 0;
 }
 
@@ -164,31 +180,42 @@ int handle_softirq_exit(struct tp_softirq *ctx)
     if (!st)
         return 0;
 
-    exp_u64 now = bpf_ktime_get_ns();
-    exp_u64 start = st->softirq_start_ns;
-    /* Clear mask BEFORE resetting start_ns/vec so A-2 double-check sees exit cleanly. */
-    __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_SOFTIRQ);
-    st->softirq_start_ns = 0;
-    st->cur_softirq_vec = IRQ_VEC_NONE;
-
-    if (start > 0 && now > start) {
-        exp_u64 dur_ns = now - start;
-        st->softirq_total_ns += dur_ns;
-        if (dur_ns > st->softirq_max_ns)
-            st->softirq_max_ns = dur_ns;
-        /* Preserve 0.1us precision for D_us^2 without risking 64-bit overflow. */
-        exp_u64 d_01us = dur_ns / 100ULL;
-        st->softirq_sum_sq_us += (d_01us * d_01us) / 100ULL;
-
-        /* SPEC v5 (B-1): Non-invasive per-CPU duration ring for Gate 4 empirical MRL. */
-        struct irq_dur_ring *ring = get_dur_ring();
-        if (ring) {
-            exp_u64 idx = ring->write_idx;
-            ring->dur_us[idx & IRQ_DUR_RING_MASK] = (exp_u32)(dur_ns / 1000ULL);
-            ring->write_idx = idx + 1;
-        }
+    if (st->softirq_depth == 0) {
+        /* Attached mid-SoftIRQ before matching entry; keep state clean without underflow. */
+        __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_SOFTIRQ);
+        st->softirq_start_ns = 0;
+        st->cur_softirq_vec = IRQ_VEC_NONE;
+        return 0;
     }
-    st->softirq_cnt += 1;
+
+    exp_u32 new_depth = __sync_sub_and_fetch(&st->softirq_depth, 1);
+    if (new_depth == 0) {
+        exp_u64 now = bpf_ktime_get_ns();
+        exp_u64 start = st->softirq_start_ns;
+        /* Clear mask BEFORE resetting start_ns/vec so A-2 double-check sees exit cleanly. */
+        __sync_fetch_and_and(&st->in_irq_mask, ~IRQ_MASK_SOFTIRQ);
+        st->softirq_start_ns = 0;
+        st->cur_softirq_vec = IRQ_VEC_NONE;
+
+        if (start > 0 && now > start) {
+            exp_u64 dur_ns = now - start;
+            st->softirq_total_ns += dur_ns;
+            if (dur_ns > st->softirq_max_ns)
+                st->softirq_max_ns = dur_ns;
+            /* Preserve 0.1us precision for D_us^2 without risking 64-bit overflow. */
+            exp_u64 d_01us = dur_ns / 100ULL;
+            st->softirq_sum_sq_us += (d_01us * d_01us) / 100ULL;
+
+            /* SPEC v5 (B-1): Non-invasive per-CPU duration ring for Gate 4 empirical age bins. */
+            struct irq_dur_ring *ring = get_dur_ring();
+            if (ring) {
+                exp_u64 idx = ring->write_idx;
+                ring->dur_us[idx & IRQ_DUR_RING_MASK] = (exp_u32)(dur_ns / 1000ULL);
+                ring->write_idx = idx + 1;
+            }
+        }
+        st->softirq_cnt += 1;
+    }
     return 0;
 }
 

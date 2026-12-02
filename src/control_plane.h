@@ -183,7 +183,8 @@ inline uint64_t get_discrete_spin_budget(int32_t owner_cpu,
                                          const volatile struct irq_cpu_stats* irq_map) {
     const PolicyTable& tbl = policy.load_active();
     if (owner_cpu < 0 || owner_cpu >= kNumMonitoredCpus) {
-        return tbl.budget_normal_disc[0];
+        // Lock is in unlock/handoff transition: spin briefly instead of leaking CPU 0's policy.
+        return tbl.cpark_ns;
     }
     if (irq_map != nullptr &&
         __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE) != 0) {
@@ -200,7 +201,8 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
                                            const volatile struct irq_cpu_stats* irq_map) {
     const PolicyTable& tbl = policy.load_active();
     if (owner_cpu < 0 || owner_cpu >= kNumMonitoredCpus) {
-        return tbl.tau_base_cont[0];
+        // Lock is in unlock/handoff transition: spin briefly instead of leaking CPU 0's policy.
+        return tbl.cpark_ns;
     }
     uint64_t budget = tbl.tau_base_cont[owner_cpu];
     if (budget == 0) {
@@ -242,13 +244,15 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
 
 // Gate 4 (irqware_p): Build 4-bin elapsed-age spin budgets from recent 64 SoftIRQ durations.
 // For each age threshold e_b in {0, 0.25*C, 0.5*C, 1.0*C}, computes the mean remaining duration
-// among recent IRQs that lasted longer than e_b. If remaining + tau_norm/2 >= C_park -> park (0).
+// among recent IRQs that lasted longer than e_b. Uses true median_hold_ns/2 (not plateau-extended
+// tau_norm/2) as expected remaining CS so harmless short IRQs are not falsely over-parked.
 inline void compute_pressure_age_bins(const uint32_t* durs_us,
                                       size_t n_durs,
                                       uint64_t tau_norm_ns,
                                       uint64_t cpark_ns,
                                       double fallback_deff_us,
-                                      uint64_t out_bins[kAgeBins]) {
+                                      uint64_t out_bins[kAgeBins],
+                                      uint64_t median_hold_ns = 0ULL) {
     if (tau_norm_ns == 0ULL) {
         for (size_t b = 0; b < kAgeBins; ++b) {
             out_bins[b] = 0ULL;
@@ -256,7 +260,10 @@ inline void compute_pressure_age_bins(const uint32_t* durs_us,
         return;
     }
     const double cpark_us = static_cast<double>(cpark_ns) / 1000.0;
-    const double half_cs_us = static_cast<double>(tau_norm_ns) / 2000.0;
+    const uint64_t cs_est_ns = (median_hold_ns > 0ULL && median_hold_ns < tau_norm_ns)
+                                   ? median_hold_ns
+                                   : tau_norm_ns;
+    const double half_cs_us = static_cast<double>(cs_est_ns) / 2000.0;
     const double thresholds_us[kAgeBins] = {0.0, 0.25 * cpark_us, 0.50 * cpark_us, cpark_us};
 
     for (size_t b = 0; b < kAgeBins; ++b) {
@@ -298,7 +305,8 @@ inline uint64_t get_pressure_spin_budget(int32_t owner_cpu,
                                          const volatile struct irq_cpu_stats* irq_map) {
     const PolicyTable& tbl = policy.load_active();
     if (owner_cpu < 0 || owner_cpu >= kNumMonitoredCpus) {
-        return tbl.tau_normal_p[0];
+        // Lock is in unlock/handoff transition: spin briefly instead of leaking CPU 0's policy.
+        return tbl.cpark_ns;
     }
     const uint64_t base = tbl.tau_normal_p[owner_cpu];
     if (base == 0ULL) {
@@ -525,6 +533,7 @@ public:
                 next_tbl.budget_in_irq_disc[c] = burst_regime ? 0ULL : tau_cont;
             } else if (mode_ == PolicyMode::kPressure) {
                 const uint64_t tau_cont = compute_exact_continuous_tau_ns(scratch_, M, cpark_ns_);
+                const uint64_t median_hold_ns = (M > 0) ? scratch_[M / 2] : tau_cont;
 
                 // Gate 4: Dimensionless IRQ Pressure P(t) = EWMA(rho * S), where
                 //   D_eff = E[D^2] / E[D] = sum(D^2) / sum(D) (size-biased duration),
@@ -569,13 +578,13 @@ public:
                 next_tbl.pressure_P[c] = pressure_P_[c];
                 next_tbl.severity_S[c] = severity_S_[c];
 
-                // 2) Reactive in-IRQ policy: high-P/high-S fast-park (0.6 ns, zero clock_gettime)
-                //    vs mixed-envelope 4-bin elapsed-age table from eBPF irq_dur_ring_map.
-                const double half_cs_ratio =
-                    (cpark_ns_ > 0ULL) ? (static_cast<double>(tau_norm) / (2.0 * static_cast<double>(cpark_ns_))) : 0.0;
+                // 2) Reactive in-IRQ policy: high-P/high-S fast-park (0.55 ns, zero clock_gettime)
+                //    when base CS requires park, P >= P_crit, or effective severity S >= 1.0 (D_eff >= C_park).
+                //    Otherwise (0 < S < 1.0 & P < P_crit, e.g. tiny/mixed IRQs), consult 4-bin age table
+                //    so harmless short IRQs spin cleanly while surviving heavy tails park promptly.
                 const bool fast_park =
                     (tau_norm == 0ULL) || (pressure_P_[c] >= pressure_pcrit_) ||
-                    ((severity_S_[c] + half_cs_ratio) >= 1.0);
+                    (severity_S_[c] >= 1.0);
 
                 if (fast_park) {
                     next_tbl.budget_in_irq_fast_p[c] = 0ULL;
@@ -587,7 +596,7 @@ public:
                     const size_t n_durs = copy_dur_ring(c, dur_buf);
                     compute_pressure_age_bins(
                         dur_buf, n_durs, tau_norm, cpark_ns_,
-                        severity_S_[c] * cpark_us_, next_tbl.age_budget_p[c]);
+                        severity_S_[c] * cpark_us_, next_tbl.age_budget_p[c], median_hold_ns);
                     next_tbl.budget_in_irq_fast_p[c] = UINT64_MAX;
                 }
             }
