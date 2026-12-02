@@ -1312,6 +1312,16 @@ def plot_slide2_envelope(df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path) -
     if sc_sub.empty:
         sc_sub = sub[sub["cond"] == trace_sc]
 
+    cdf_top = None
+    for lk in ("irqware_p", "irqware_c", "irqware_d"):
+        rows = sc_sub[sc_sub["lock"] == lk]
+        if rows.empty:
+            continue
+        cp = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_ctrl_trace.csv")
+        if cp is not None:
+            cdf_top = pd.read_csv(cp)
+            break
+
     env_loaded = False
     for lk in ("irqware_p", "irqware_c"):
         rows = sc_sub[sc_sub["lock"] == lk]
@@ -1319,6 +1329,8 @@ def plot_slide2_envelope(df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path) -
             ep = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_env_trace.csv")
             if ep is not None:
                 edf = pd.read_csv(ep)
+                if cdf_top is not None and not cdf_top.empty:
+                    edf = edf[edf["time_ms"] <= float(cdf_top["time_ms"].max())]
                 ax_top.fill_between(edf["time_ms"], 0, edf["k_sent"], color="#fdae6b", alpha=0.45,
                                     label="Envelope Generator Burst K(t) (pkts)")
                 ax_top.plot(edf["time_ms"], edf["k_sent"], color="#d94801", linewidth=1.2)
@@ -1327,20 +1339,12 @@ def plot_slide2_envelope(df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path) -
                 break
 
     ax_top_r = ax_top.twinx() if env_loaded else ax_top
-    for lk in ("irqware_p", "irqware_c", "irqware_d"):
-        rows = sc_sub[sc_sub["lock"] == lk]
-        if rows.empty:
-            continue
-        cp = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_ctrl_trace.csv")
-        if cp is None:
-            continue
-        cdf = pd.read_csv(cp)
-        ax_top_r.plot(cdf["time_ms"], cdf["cpu0_irq_pressure"] * 100.0, color="#2c3e50",
+    if cdf_top is not None and not cdf_top.empty:
+        ax_top_r.plot(cdf_top["time_ms"], cdf_top["cpu0_irq_pressure"] * 100.0, color="#2c3e50",
                       linewidth=1.4, alpha=0.90, label="CPU 0 SoftIRQ Pressure (%)")
         ax_top_r.set_ylabel("CPU 0 SoftIRQ Pressure (%)", color="#2c3e50")
         if env_loaded:
             ax_top_r.grid(False)
-        break
 
     ax_top.set_xlabel("Elapsed Measurement Time (ms)")
     ax_top.set_title(f"(a) Seed-Matched Stochastic Envelope Waveform K(t) vs Kernel SoftIRQ ({trace_sc}, cs={cs_exp5}µs)")
@@ -1373,8 +1377,11 @@ def plot_slide2_envelope(df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path) -
         ax.set_xticklabels([sc_labels.get(s, s) for s in sc_order], fontsize=8.8)
         ax.set_ylabel(ylabel)
         ax.set_title(title)
+        ymax = ax.get_ylim()[1]
+        if ymax > 0:
+            ax.set_ylim(0, ymax * (1.26 if ax is ax_bl else 1.18))
 
-    ax_bl.legend(ncol=3, frameon=True, loc="lower left", fontsize=8.2)
+    ax_bl.legend(ncol=3, frameon=True, loc="upper center", fontsize=8.0)
     fig.suptitle(
         f"Fig 2. Realistic Mock Environment (Stochastic Envelope Generator, cs={cs_exp5}µs)",
         y=0.99, fontsize=12.0, fontweight="bold",
@@ -1532,6 +1539,8 @@ def plot_slide4_overhead_and_adaptation(
         ax_r = ax.twinx()
         p_plotted = False
         max_time_ms = 0.0
+        max_tau_us = 0.0
+        max_p_val = 0.0
         for lk, ls, lw in (("irqware_d", "--", 1.3), ("irqware_c", ":", 1.6), ("irqware_p", "-", 2.1)):
             rows = t_sub[t_sub["lock"] == lk]
             if rows.empty:
@@ -1542,10 +1551,13 @@ def plot_slide4_overhead_and_adaptation(
             cdf = pd.read_csv(cp)
             if not cdf.empty:
                 max_time_ms = max(max_time_ms, float(cdf["time_ms"].max()))
+                max_tau_us = max(max_tau_us, float(cdf["tau_base_us"].max()))
+            lbl_tau = f"{LOCK_LABELS[lk]} τ_normal (µs)" if lk == "irqware_p" else f"{LOCK_LABELS[lk]} budget (µs)"
             ax.plot(cdf["time_ms"], cdf["tau_base_us"], color=LOCK_COLORS[lk], linestyle=ls,
-                    linewidth=lw, label=f"{LOCK_LABELS[lk]} budget (µs)")
+                    linewidth=lw, label=lbl_tau)
             plotted = True
             if lk == "irqware_p" and "pressure_P" in cdf.columns:
+                max_p_val = max(max_p_val, float(cdf["pressure_P"].max()))
                 ax_r.plot(cdf["time_ms"], cdf["pressure_P"], color="#2c3e50", alpha=0.55,
                           linewidth=1.3, label="Pressure P(t) (right)")
                 ax_r.set_ylabel("Dimensionless Pressure P(t)", color="#2c3e50")
@@ -1555,6 +1567,10 @@ def plot_slide4_overhead_and_adaptation(
             ax.axvspan(3000, min(6000, max_time_ms), color="#fce8e6", alpha=0.55, label="Heavy Burst ON")
             if max_time_ms > 9000.0:
                 ax.axvspan(9000, min(12000, max_time_ms), color="#fce8e6", alpha=0.55)
+        if max_tau_us > 0:
+            ax.set_ylim(0, max_tau_us * 1.28)
+        if p_plotted and max_p_val > 0:
+            ax_r.set_ylim(0, max_p_val * 1.28)
         if not p_plotted:
             ax_r.set_visible(False)
         ax.set_xlabel("Elapsed Measurement Time (ms)")

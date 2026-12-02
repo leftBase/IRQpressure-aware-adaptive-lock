@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-Gate 3 Automated Experimental Sweep Orchestrator (SPEC v5: Exp 0..4 + Dense 2D Pareto Grid).
+Gate 3/4/5 Automated Experimental Sweep Orchestrator (Exp 0..6 + Dense 2D Pareto + Envelope + Adversarial).
 
 Presets:
-  --preset quick     (~2.5 min) : duration=2s, reps=1, smoke test across Exp 0..5 + Pareto
-  --preset standard  (~28 min)  : Exp 1/2 (dur=5s, reps=3) + Exp 3 dense 6x7 Pareto grid (dur=3s, reps=1) + Exp 4
-  --preset pareto    (~19 min)  : Dense 6 cs_us x 7 burst regimes (42 cells x 5 locks, dur=3s, reps=2)
-  --preset envelope  (~12 min)  : Exp 0 + Exp 5 realistic aperiodic random-envelope suite (3 scenarios x 7 locks x 3 seeds)
-  --preset full      (~65 min)  : Full publication dataset (Exp 0..5)
+  --preset slides      (~12 min) : [Default] Exp 0 + Exp 2 core + Exp 4 step + Exp 5 (6 locks -> 4 slide figures)
+  --preset quick       (~2.5 min): duration=2s, reps=1, smoke test across Exp 0..5 + Pareto
+  --preset gate4       (~16 min) : Dedicated Gate 4 suite (Exp 0 + Exp 2 core + Exp 4 + Exp 5 incl. envbimodal)
+  --preset adversarial (~5.5 min): Exp 6 Red-Team torture suite (advrss, advlag, advtiny, advcs2)
+  --preset standard    (~28 min) : Exp 1/2 (dur=5s, reps=3) + Exp 3 dense 6x7 Pareto grid + Exp 4
+  --preset pareto      (~19 min) : Dense 6 cs_us x 7 burst regimes (42 cells x 6 locks, dur=3s, reps=2)
+  --preset envelope    (~12 min) : Exp 0 + Exp 5 realistic aperiodic random-envelope suite (4 scenarios x 8 locks x 3 seeds)
+  --preset full        (~65 min) : Full publication dataset (Exp 0..5)
 
 Partial re-runs (overwrites only matching tags without wiping other runs):
-  --only-exp <0|1|2|3|4|5>
-  --only-lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c>
+  --only-exp <0|1|2|3|4|5|6>
+  --only-lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c|irqware_p>
 
 Usage (inside Ubuntu VM as root):
   cd /home/clyde/irqlock
-  sudo python3 scripts/run_sweeps.py --preset quick --cpark_us 18 --out_dir results/try02_quick
-  sudo python3 scripts/run_sweeps.py --preset standard --cpark_us 18 --out_dir results/try02
+  sudo python3 scripts/run_sweeps.py --preset slides --cpark_us 18 --out_dir results/slides
+  sudo python3 scripts/run_sweeps.py --preset gate4 --cpark_us 18 --out_dir results/try04
 """
 
 import argparse
@@ -389,7 +392,7 @@ def build_sweep_plan(
         exp5_locks = ALL_7_LOCKS
         include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, False, False, True
     elif preset == "slides":
-        # Compact presentation suite (~9 min): feeds all 4 slide figures directly
+        # Compact presentation suite (~12 min, 6 core locks incl. irqware_p): feeds all 4 slide figures directly
         #   Exp 0 (overhead) + Exp 2 (controlled, no generator) + Exp 4 (step) + Exp 5 (envelope generator)
         dur, warmup_ms, reps, exp4_dur = 4, 400, 2, 12
         exp3_dur, exp3_reps = 3, 1
@@ -609,7 +612,7 @@ def main() -> int:
     parser.add_argument("--pressure_pcrit", type=float, default=0.25, help="Gate 4 irqware_p high-P fast-park threshold (default: 0.25)")
     parser.add_argument("--main_cs_us", type=int, default=12, help="Main cs_us for Exp 1/2/4 (default: 12us < C_park=18us)")
     parser.add_argument("--cs_grid", type=str, default="3,8,12,16,25,60", help="Comma-separated cs_us grid for Exp 3 Pareto")
-    parser.add_argument("--out_dir", type=str, default="results/try02")
+    parser.add_argument("--out_dir", type=str, default="results/slides")
     parser.add_argument("--light", type=str, default="10:400", help="Light burst K:GAP_US")
     parser.add_argument("--short", type=str, default="25:300", help="Short burst K:GAP_US (D < C_park)")
     parser.add_argument("--med", type=str, default="75:450", help="Medium burst K:GAP_US")
@@ -706,7 +709,7 @@ def main() -> int:
         return 0
 
     t_start = time.time()
-    active_sender_cfg: Optional[Tuple[int, int, int]] = None
+    active_sender_cfg: Optional[Tuple[int, int, str, int]] = None
 
     for idx, j in enumerate(jobs, 1):
         print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us dur={j['dur']}s) ---")
@@ -763,7 +766,7 @@ def main() -> int:
     veth.teardown()
     elapsed_min = (time.time() - t_start) / 60.0
     print(f"\n[sweep] COMPLETED {len(jobs)} runs in {elapsed_min:.2f} min -> {out_dir}")
-    print(f"[sweep] Next: python3 scripts/plot_results.py --in_dir {args.out_dir} --fig_dir figures_try02")
+    print(f"[sweep] Next: python3 scripts/plot_results.py --in_dir {args.out_dir} --fig_dir figures_slides")
     return 0
 
 
