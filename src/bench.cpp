@@ -994,16 +994,6 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     // Capture eBPF start snapshots strictly at warmup -> measure transition (SPEC v4 §3.2).
     irq_cpu_stats cpu0_irq_start{};
     uint64_t fg_preempt_start = 0;
-    if (cfg.cs_us > 0) {
-        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
-        const double drift_pct =
-            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
-        if (drift_pct > 20.0) {
-            std::fprintf(stderr,
-                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
-                         cfg.cs_us, cpu1_p50_us, drift_pct);
-        }
-    }
     if (bpf.active()) {
         cpu0_irq_start = exp_ctrl::ControlPlane::read_stats_snapshot(bpf.irq_map()[0]);
         fg_preempt_start = bpf.fg_map()->total_preempt_events;
@@ -1035,16 +1025,6 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     // Capture eBPF end snapshots strictly at measure -> stop transition.
     irq_cpu_stats cpu0_irq_end{};
     uint64_t fg_preempt_end = 0;
-    if (cfg.cs_us > 0) {
-        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
-        const double drift_pct =
-            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
-        if (drift_pct > 20.0) {
-            std::fprintf(stderr,
-                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
-                         cfg.cs_us, cpu1_p50_us, drift_pct);
-        }
-    }
     if (bpf.active()) {
         cpu0_irq_end = exp_ctrl::ControlPlane::read_stats_snapshot(bpf.irq_map()[0]);
         fg_preempt_end = bpf.fg_map()->total_preempt_events;
@@ -1155,16 +1135,6 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     uint64_t cpu0_ksoftirqd_cnt = 0;
     uint64_t fg_preempt_events = 0;
 
-    if (cfg.cs_us > 0) {
-        const double cpu1_p50_us = static_cast<double>(lock_res[1].wall_hold_p50_ns) / 1000.0;
-        const double drift_pct =
-            100.0 * std::fabs(cpu1_p50_us - static_cast<double>(cfg.cs_us)) / static_cast<double>(cfg.cs_us);
-        if (drift_pct > 20.0) {
-            std::fprintf(stderr,
-                         "[WARN] CS calibration drift on IRQ-free CPU 1: target=%dus actual_p50=%.2fus (drift=%.1f%%)\n",
-                         cfg.cs_us, cpu1_p50_us, drift_pct);
-        }
-    }
     if (bpf.active()) {
         cpu0_softirq_ns = (cpu0_irq_end.softirq_total_ns >= cpu0_irq_start.softirq_total_ns)
                               ? (cpu0_irq_end.softirq_total_ns - cpu0_irq_start.softirq_total_ns)

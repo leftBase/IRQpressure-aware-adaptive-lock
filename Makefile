@@ -38,7 +38,7 @@ $(BENCH_BIN): $(BENCH_SRC) $(BENCH_HDR)
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) -I$(BPF_DIR) $(BENCH_SRC) -o $(BENCH_BIN) $(LDFLAGS)
 
 $(SENDER_BIN): $(NET_DIR)/udp_burst_sender.c
-	$(CC) $(CFLAGS) $(NET_DIR)/udp_burst_sender.c -o $(SENDER_BIN)
+	$(CC) $(CFLAGS) $(NET_DIR)/udp_burst_sender.c -o $(SENDER_BIN) -lm
 
 $(SINK_BIN): $(NET_DIR)/udp_sink.c
 	$(CC) $(CFLAGS) $(NET_DIR)/udp_sink.c -o $(SINK_BIN)
