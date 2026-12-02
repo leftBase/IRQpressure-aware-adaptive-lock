@@ -46,7 +46,9 @@ struct irq_cpu_stats {
     exp_u32 cur_softirq_vec;       /* offset 4:  active softirq vec (e.g. 3=NET_RX) or IRQ_VEC_NONE */
     exp_u64 hardirq_start_ns;      /* offset 8:  active Hard IRQ start timestamp */
     exp_u64 softirq_start_ns;      /* offset 16: active SoftIRQ start timestamp */
-    exp_u64 _hot_pad[5];           /* offset 24..63: isolates hot fields onto cache line 0 */
+    exp_u32 hardirq_depth;         /* offset 24: nesting depth for Hard IRQ re-entrancy safety */
+    exp_u32 softirq_depth;         /* offset 28: nesting depth for SoftIRQ re-entrancy safety */
+    exp_u64 _hot_pad[4];           /* offset 32..63: isolates hot fields onto cache line 0 */
 
     /* --- Cache Line 1 (COLD: 64 bytes, Control Plane 10ms) --- */
     exp_u64 hardirq_total_ns;      /* offset 64 */
