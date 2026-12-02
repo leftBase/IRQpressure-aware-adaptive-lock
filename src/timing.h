@@ -94,7 +94,7 @@ inline uint64_t run_compute_iters(uint64_t iters, uint64_t* buf, size_t mask, ui
 }
 
 // Calibrate iterations per microsecond of pure CPU time using CLOCK_THREAD_CPUTIME_ID.
-// Should be invoked single-threaded while pinned to CPU 0.
+// MUST be invoked single-threaded while pinned to quiet IRQ-free CPU 4 (NOT CPU 0).
 inline double calibrate_iters_per_us() {
     alignas(64) uint64_t cal_buf[kWorkBufElems] = {};
     for (size_t i = 0; i < kWorkBufElems; ++i) {

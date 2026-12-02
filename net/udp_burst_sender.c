@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,22 +41,38 @@ static uint64_t now_mono_ns(void)
 
 static void sleep_until_ns(uint64_t target_ns)
 {
-    struct timespec ts;
-    ts.tv_sec = (time_t)(target_ns / 1000000000ULL);
-    ts.tv_nsec = (long)(target_ns % 1000000000ULL);
-    while (!g_stop) {
-        int rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
-        if (rc == 0) {
-            return;
-        }
-        if (rc == EINTR) {
-            if (g_stop) {
-                return;
+    /*
+     * On VM kernels, clock_nanosleep() alone suffers ~50-80 us wakeup slack, which halves
+     * the true PPS of short-gap Paced profiles (e.g. gap=100 us) relative to Heavy (gap=1600 us).
+     * Since udp_burst_sender runs on dedicated generator CPU 5, sleep until 80 us before
+     * target_ns and spin-wait the final <= 80 us for sub-microsecond pacing accuracy.
+     */
+    const uint64_t spin_guard_ns = 80000ULL;
+    uint64_t now = now_mono_ns();
+    if (target_ns > now + spin_guard_ns) {
+        uint64_t wake_ns = target_ns - spin_guard_ns;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(wake_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(wake_ns % 1000000000ULL);
+        while (!g_stop) {
+            int rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            if (rc == 0) {
+                break;
             }
-            continue;
+            if (rc == EINTR) {
+                if (g_stop) {
+                    return;
+                }
+                continue;
+            }
+            fprintf(stderr, "FATAL: clock_nanosleep failed: %s (%d)\n", strerror(rc), rc);
+            exit(1);
         }
-        fprintf(stderr, "FATAL: clock_nanosleep failed: %s (%d)\n", strerror(rc), rc);
-        exit(1);
+    }
+    while (!g_stop && now_mono_ns() < target_ns) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
     }
 }
 
@@ -160,6 +177,8 @@ int main(int argc, char **argv)
     }
 
     pin_to_cpu(cpu);
+    /* Minimize Linux kernel timer slack (default 50 us -> 1 ns) for accurate Exp 1 pacing. */
+    prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {

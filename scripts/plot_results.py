@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Gate 3 Publication Figure Generator (SPEC v5: fig0 .. fig5).
+Gate 3 Publication Figure Generator (SPEC v5: fig0 .. fig6 + Pareto Frontier Analysis).
 
-Generates up to 6 publication-quality PNG figures (plus summary CSV tables) from
-`results/gate3/` produced by `scripts/run_sweeps.py`. Gracefully skips any figure
-whose experiment rows are absent (so it works seamlessly with `--preset quick` too).
+Generates up to 7 publication-quality PNG figures (plus summary & Pareto CSV tables) from
+`results/<run_dir>/` produced by `scripts/run_sweeps.py`. Works dynamically with any cs_us
+grid and burst profile set (including Try 01 legacy 3x4 data and Try 02+ dense 6x7 grids).
 
 Usage:
-  python3 scripts/plot_results.py --in_dir results/gate3 --fig_dir figures
+  python3 scripts/plot_results.py --in_dir results/try02 --fig_dir figures_try02
 """
 
 import argparse
@@ -20,10 +20,14 @@ from typing import Dict, List, Optional, Tuple
 import matplotlib
 matplotlib.use("Agg")  # Headless SSH-safe backend
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 import numpy as np
 import pandas as pd
 
 LOCK_ORDER = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c"]
+CORE_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
+BURST_ORDER = ["none", "light", "short", "med", "boundary", "heavy", "extreme"]
+
 LOCK_LABELS = {
     "ttas": "TTAS",
     "backoff": "Backoff",
@@ -42,6 +46,15 @@ LOCK_COLORS = {
     "irqware_d": "#2b8cbe",
     "irqware_c": "#d95f02",
 }
+LOCK_MARKERS = {
+    "ttas": "s",
+    "backoff": "v",
+    "mutex": "D",
+    "adaptive": "^",
+    "flexguard": "X",
+    "irqware_d": "o",
+    "irqware_c": "*",
+}
 
 TAG_RE = re.compile(r"^exp(?P<exp>\d+)_(?P<cond>[a-z0-9]+)_cs(?P<cs>\d+)_(?P<lock>[a-z0-9_]+)_r(?P<rep>\d+)$")
 
@@ -53,6 +66,13 @@ def parse_tag(tag: str) -> Tuple[Optional[int], Optional[str], Optional[int], Op
     return int(m.group("exp")), m.group("cond"), int(m.group("cs")), int(m.group("rep"))
 
 
+def ordered_conds(available: List[str]) -> List[str]:
+    avail_set = set(available)
+    ordered = [c for c in BURST_ORDER if c in avail_set]
+    extras = sorted(c for c in avail_set if c not in BURST_ORDER and c != "fifo99")
+    return ordered + extras
+
+
 def med_iqr(series: pd.Series) -> Tuple[float, float, float]:
     vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy()
     if len(vals) == 0:
@@ -60,6 +80,19 @@ def med_iqr(series: pd.Series) -> Tuple[float, float, float]:
     med = float(np.median(vals))
     q25, q75 = np.percentile(vals, [25, 75])
     return med, max(0.0, med - float(q25)), max(0.0, float(q75) - med)
+
+
+def pareto_mask_max_max(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Return boolean mask of non-dominated points maximizing both x and y."""
+    n = len(x)
+    is_front = np.ones(n, dtype=bool)
+    for i in range(n):
+        if not is_front[i]:
+            continue
+        dominated = (x >= x[i]) & (y >= y[i]) & ((x > x[i]) | (y > y[i]))
+        if np.any(dominated):
+            is_front[i] = False
+    return is_front
 
 
 def style_axes() -> None:
@@ -73,6 +106,18 @@ def style_axes() -> None:
         "grid.alpha": 0.3,
         "figure.dpi": 180,
     })
+
+
+def detect_main_cs(df: pd.DataFrame, meta: Dict) -> int:
+    if "main_cs_us" in meta:
+        cand = int(meta["main_cs_us"])
+        if cand in df["cs_us"].unique():
+            return cand
+    exp2 = df[df["exp"] == 2]
+    if not exp2.empty:
+        return int(exp2["cs_us"].mode().iloc[0])
+    cs_vals = sorted(int(v) for v in df["cs_us"].dropna().unique())
+    return cs_vals[len(cs_vals) // 2] if cs_vals else 12
 
 
 def plot_fig0_overhead(in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
@@ -89,7 +134,6 @@ def plot_fig0_overhead(in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
 
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
 
-    # Left: Data Plane ns
     ax = axes[0]
     if not dp.empty:
         x = np.arange(len(dp))
@@ -107,7 +151,6 @@ def plot_fig0_overhead(in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
                 ax.annotate(f"{h:.2f} ns", (bar.get_x() + bar.get_width() / 2, h),
                             ha="center", va="bottom", fontsize=8.5, xytext=(0, 3), textcoords="offset points")
 
-    # Right: Control Plane us + C_park summary
     ax = axes[1]
     if not cp.empty:
         row = cp.iloc[0]
@@ -149,15 +192,14 @@ def plot_fig1_mgf(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> bool:
     if not conds:
         return False
 
+    cs_exp1 = int(sub["cs_us"].mode().iloc[0])
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.3))
 
-    # Left: Theoretical lambda * c * E[D^2] vs Empirical Var(wall_hold) on CPU 0
     theo_vals, emp_vals, soft_pcts = [], [], []
     cdf_data: Dict[str, np.ndarray] = {}
 
     for c in conds:
         crows = sub[sub["cond"] == c]
-        # Approximate duration from softirq_cnt & rate (default 5s or 2s)
         t_list, e_list, s_list = [], [], []
         for _, r in crows.iterrows():
             sp = in_dir / f"{r['tag']}_samples.csv"
@@ -194,7 +236,6 @@ def plot_fig1_mgf(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> bool:
     ax.set_title("Same Avg Load, Exploding 2nd Moment E[D²]")
     ax.legend(frameon=True)
 
-    # Right: Empirical Tail CCDF (1 - CDF) of CPU 0 wall_hold_ns
     ax = axes[1]
     palette = {"paced": "#1b9e77", "med": "#7570b3", "heavy": "#d95f02"}
     for c in conds:
@@ -210,10 +251,10 @@ def plot_fig1_mgf(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> bool:
     ax.axhline(0.01, color="#555", linestyle="--", linewidth=1.0, label="P99 line (0.01)")
     ax.set_xlabel("CPU 0 Lock Hold Time wall_hold (µs)")
     ax.set_ylabel("Tail Probability P(Hold > x)")
-    ax.set_title("Empirical Hold-Time Tail (TTAS, cs=20µs)")
+    ax.set_title(f"Empirical Hold-Time Tail (TTAS, cs={cs_exp1}µs)")
     ax.legend(frameon=True)
 
-    fig.suptitle("Fig 1. MGF Variance Proof — Paced vs Burst at Equal Average Load", y=1.02)
+    fig.suptitle(f"Fig 1. MGF Variance Proof — Paced vs Burst at Equal Average Load (cs={cs_exp1}µs)", y=1.02)
     fig.tight_layout()
     out = fig_dir / "fig1_mgf_variance.png"
     fig.savefig(out, bbox_inches="tight")
@@ -222,20 +263,21 @@ def plot_fig1_mgf(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> bool:
     return True
 
 
-def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
+def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> bool:
     sub = df[df["exp"] == 2].copy()
     if sub.empty:
         print("[skip] fig2_main_7locks.png (no Exp 2 rows)")
         return False
 
-    conds = [c for c in ("none", "short", "boundary", "heavy") if c in sub["cond"].unique()]
+    conds = ordered_conds(sub["cond"].unique().tolist())
     locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
     if not conds or not locks:
         return False
 
-    fig, axes = plt.subplots(2, 2, figsize=(13.0, 8.6))
+    fig_w = max(13.0, 2.2 * len(conds) + 4.5)
+    fig, axes = plt.subplots(2, 2, figsize=(fig_w, 8.6))
     x = np.arange(len(conds))
-    w = 0.80 / max(1, len(locks))
+    w = 0.82 / max(1, len(locks))
 
     def grouped_bars(ax, col: str, scale: float, ylabel: str, title: str, logy: bool = False):
         for li, lock in enumerate(locks):
@@ -257,7 +299,7 @@ def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
         if logy:
             ax.set_yscale("log")
 
-    grouped_bars(axes[0, 0], "total_lock_ops_s", 1e-3, "Lock Throughput (k ops/s)", "(a) Lock Throughput (cs=20µs)")
+    grouped_bars(axes[0, 0], "total_lock_ops_s", 1e-3, "Lock Throughput (k ops/s)", f"(a) Lock Throughput (cs={main_cs}µs)")
     axes[0, 0].legend(ncol=2, frameon=True, loc="best")
 
     grouped_bars(axes[0, 1], "avg_bg_cpu_pct", 1.0, "Avg BG Worker CPU (%)", "(b) Background Worker Preservation (B1..B3)")
@@ -297,7 +339,7 @@ def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
     else:
         ax.set_visible(False)
 
-    fig.suptitle("Fig 2. Main 7-Lock Comparison across SoftIRQ Regimes (cs_us = 20)", y=1.01)
+    fig.suptitle(f"Fig 2. Main 7-Lock Comparison across SoftIRQ Regimes (cs_us = {main_cs})", y=1.01)
     fig.tight_layout()
     out = fig_dir / "fig2_main_7locks.png"
     fig.savefig(out, bbox_inches="tight")
@@ -306,18 +348,16 @@ def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
     return True
 
 
-def plot_fig3_heatmap(df: pd.DataFrame, fig_dir: Path) -> bool:
-    # Combine Exp 3 (cs=5, 80) + deduplicated Exp 2 (cs=20)
-    sub = df[df["exp"].isin([2, 3]) & df["cond"].isin(["none", "short", "boundary", "heavy"])].copy()
-    cs_list = [c for c in (5, 20, 80) if c in sub["cs_us"].unique()]
-    conds = [c for c in ("none", "short", "boundary", "heavy") if c in sub["cond"].unique()]
-    core_locks = [l for l in ("ttas", "mutex", "flexguard", "irqware_d", "irqware_c") if l in sub["lock"].unique()]
+def plot_fig3_heatmap(df: pd.DataFrame, fig_dir: Path, meta: Dict) -> bool:
+    sub = df[df["exp"].isin([2, 3]) & (df["cond"] != "fifo99")].copy()
+    cs_list = sorted(int(c) for c in sub["cs_us"].dropna().unique())
+    conds = ordered_conds(sub["cond"].dropna().unique().tolist())
+    core_locks = [l for l in CORE_LOCKS if l in sub["lock"].unique()]
     if len(cs_list) < 2 or len(conds) < 2 or not core_locks:
-        print("[skip] fig3_heatmap_2d.png (need Exp 3 + Exp 2 rows)")
+        print("[skip] fig3_heatmap_2d.png (need multi-cs & multi-burst rows)")
         return False
 
-    # Winner metric per cell: normalized lock throughput + normalized BG preservation (Pareto score)
-    # At mode=none, pure lock throughput dominates; under IRQ, balanced (0.65*norm_lock + 0.35*norm_bg).
+    cpark_us = float(meta.get("cpark_used_us", 18.0))
     winner_idx = np.zeros((len(cs_list), len(conds)), dtype=int)
     cell_text: List[List[str]] = [["" for _ in conds] for _ in cs_list]
 
@@ -334,7 +374,7 @@ def plot_fig3_heatmap(df: pd.DataFrame, fig_dir: Path) -> bool:
             for lk, r in agg.iterrows():
                 norm_l = float(r["total_lock_ops_s"]) / max_lock
                 norm_b = (float(r["avg_bg_cpu_pct"]) / max_bg) if max_bg > 1.0 else 0.0
-                score = norm_l if cond == "none" else (0.65 * norm_l + 0.35 * norm_b)
+                score = norm_l if (cond == "none" and cs < cpark_us) else (0.65 * norm_l + 0.35 * norm_b)
                 if score > best_score:
                     best_score = score
                     best_lock = str(lk)
@@ -342,52 +382,64 @@ def plot_fig3_heatmap(df: pd.DataFrame, fig_dir: Path) -> bool:
             w_row = agg.loc[best_lock]
             cell_text[ri][ci] = (
                 f"{LOCK_LABELS.get(best_lock, best_lock)}\n"
-                f"{w_row['total_lock_ops_s']/1e3:.1f}k | BG {w_row['avg_bg_cpu_pct']:.1f}%"
+                f"{w_row['total_lock_ops_s']/1e3:.1f}k | BG {w_row['avg_bg_cpu_pct']:.0f}%"
             )
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.6), gridspec_kw={"width_ratios": [1.35, 1.0]})
+    fig_w = max(13.0, 1.55 * len(conds) + 5.0)
+    fig_h = max(4.8, 0.85 * len(cs_list) + 1.8)
+    fig, axes = plt.subplots(1, 2, figsize=(fig_w, fig_h), gridspec_kw={"width_ratios": [1.55, 1.0]})
 
-    # Left: 2D Winner Heatmap
     ax = axes[0]
-    from matplotlib.colors import ListedColormap
     cmap = ListedColormap([LOCK_COLORS[l] for l in core_locks])
-    ax.imshow(winner_idx, cmap=cmap, vmin=0, vmax=len(core_locks) - 1, aspect="auto", alpha=0.82)
+    ax.imshow(winner_idx, cmap=cmap, vmin=0, vmax=len(core_locks) - 1, aspect="auto", alpha=0.84)
     ax.set_xticks(np.arange(len(conds)))
     ax.set_xticklabels([c.capitalize() for c in conds])
     ax.set_yticks(np.arange(len(cs_list)))
     ax.set_yticklabels([f"cs = {c} µs" for c in cs_list])
-    ax.set_title("(a) 2D Regime Winner Map (Pareto Score)")
+    ax.set_title("(a) 2D Regime Winner Map (Pareto Score: 0.65 Lock + 0.35 BG)")
     ax.grid(False)
+
+    # Horizontal divider marking C_park boundary between cs < C_park and cs >= C_park
+    below = [i for i, c in enumerate(cs_list) if c < cpark_us]
+    above = [i for i, c in enumerate(cs_list) if c >= cpark_us]
+    if below and above:
+        ax.axhline(below[-1] + 0.5, color="white", linestyle="--", linewidth=2.0)
+
+    txt_fs = 7.3 if len(conds) >= 6 else 8.4
     for ri in range(len(cs_list)):
         for ci in range(len(conds)):
             ax.text(ci, ri, cell_text[ri][ci], ha="center", va="center",
-                    fontsize=8.5, fontweight="bold", color="white",
-                    bbox=dict(boxstyle="round,pad=0.22", facecolor="black", alpha=0.35, edgecolor="none"))
+                    fontsize=txt_fs, fontweight="bold", color="white",
+                    bbox=dict(boxstyle="round,pad=0.20", facecolor="black", alpha=0.38, edgecolor="none"))
 
     # Right: Zero-IRQ Overhead vs TTAS across cs_us
     ax = axes[1]
     none_sub = sub[sub["cond"] == "none"]
-    ovh_d, ovh_c = [], []
+    ovh_d, ovh_c, bg_c = [], [], []
     for cs in cs_list:
         t_med = float(none_sub[(none_sub["cs_us"] == cs) & (none_sub["lock"] == "ttas")]["total_lock_ops_s"].median())
         d_med = float(none_sub[(none_sub["cs_us"] == cs) & (none_sub["lock"] == "irqware_d")]["total_lock_ops_s"].median())
         c_med = float(none_sub[(none_sub["cs_us"] == cs) & (none_sub["lock"] == "irqware_c")]["total_lock_ops_s"].median())
+        c_bg = float(none_sub[(none_sub["cs_us"] == cs) & (none_sub["lock"] == "irqware_c")]["avg_bg_cpu_pct"].median())
         ovh_d.append(100.0 * (t_med - d_med) / t_med if t_med > 0 and not np.isnan(d_med) else 0.0)
         ovh_c.append(100.0 * (t_med - c_med) / t_med if t_med > 0 and not np.isnan(c_med) else 0.0)
+        bg_c.append(0.0 if np.isnan(c_bg) else c_bg)
 
     x = np.arange(len(cs_list))
     w = 0.34
     ax.bar(x - w / 2, ovh_d, w, label="IRQware-D", color=LOCK_COLORS["irqware_d"])
     ax.bar(x + w / 2, ovh_c, w, label="IRQware-C", color=LOCK_COLORS["irqware_c"])
-    ax.axhline(3.0, color="#c0392b", linestyle="--", linewidth=1.2, label="3.0% Target Limit")
+    ax.axhline(3.0, color="#c0392b", linestyle="--", linewidth=1.2, label="3.0% Spin-Zone Limit")
     ax.axhline(0.0, color="#333", linewidth=0.8)
+    if below and above:
+        ax.axvline(below[-1] + 0.5, color="#2c3e50", linestyle=":", linewidth=1.4, label=f"C_park ≈ {cpark_us:.0f}µs")
     ax.set_xticks(x)
-    ax.set_xticklabels([f"cs={c}µs" for c in cs_list])
-    ax.set_ylabel("Zero-IRQ Throughput Overhead vs TTAS (%)")
-    ax.set_title("(b) Zero-IRQ Overhead Check (Lower = Better)")
-    ax.legend(frameon=True)
+    ax.set_xticklabels([f"{c}µs\n(BG {b:.0f}%)" for c, b in zip(cs_list, bg_c)], fontsize=8.2)
+    ax.set_ylabel("Zero-IRQ Throughput Diff vs TTAS (%)")
+    ax.set_title("(b) Zero-IRQ Spin Overhead (cs < C_park) vs Intentional Park (cs > C_park)")
+    ax.legend(frameon=True, fontsize=8.0)
 
-    fig.suptitle("Fig 3. 2D Break-even Heatmap & Zero-IRQ Overhead Across CS Lengths", y=1.02)
+    fig.suptitle(f"Fig 3. {len(cs_list)}×{len(conds)} Break-even Heatmap & Zero-IRQ Overhead Across CS Lengths", y=1.02)
     fig.tight_layout()
     out = fig_dir / "fig3_heatmap_2d.png"
     fig.savefig(out, bbox_inches="tight")
@@ -396,20 +448,21 @@ def plot_fig3_heatmap(df: pd.DataFrame, fig_dir: Path) -> bool:
     return True
 
 
-def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> bool:
+def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
     sub = df[df["exp"] == 4].copy()
     if sub.empty:
         print("[skip] fig4_dynamic_step.png (no Exp 4 rows)")
         return False
 
-    fig, axes = plt.subplots(3, 1, figsize=(11.0, 8.2), sharex=True)
+    cpark_us = float(meta.get("cpark_used_us", 18.0))
+    cs_exp4 = int(sub["cs_us"].mode().iloc[0])
+    fig, axes = plt.subplots(3, 1, figsize=(11.4, 8.5), sharex=True)
 
-    # Shaded Heavy Burst windows: [3..6s] and [9..12s]
     for ax in axes:
         ax.axvspan(3000, 6000, color="#fce8e6", alpha=0.55, label="Heavy Burst ON" if ax is axes[0] else None)
         ax.axvspan(9000, 12000, color="#fce8e6", alpha=0.55)
 
-    # Row 1 & 2: ctrl_trace.csv for irqware_d and irqware_c (rep 1)
+    ax1r = axes[1].twinx()
     for lk, col in (("irqware_d", LOCK_COLORS["irqware_d"]), ("irqware_c", LOCK_COLORS["irqware_c"])):
         rows = sub[sub["lock"] == lk]
         if rows.empty:
@@ -424,23 +477,33 @@ def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> boo
                          linewidth=1.5, label="CPU 0 IRQ Pressure (%)")
             ax0r = axes[0].twinx()
             ax0r.plot(cdf["time_ms"], cdf["cpu0_mean_D_us"], color="#d95f02",
-                      linewidth=1.2, alpha=0.8, label="Mean SoftIRQ D (µs)")
+                      linewidth=1.1, alpha=0.75, label="Mean SoftIRQ D (µs)")
             ax0r.set_ylabel("Mean SoftIRQ D (µs)", color="#d95f02")
             ax0r.grid(False)
-        axes[1].plot(cdf["time_ms"], cdf["tau_base_us"], color=col, linestyle="--", alpha=0.65,
-                     label=f"{LOCK_LABELS[lk]} tau_base (µs)")
-        axes[1].plot(cdf["time_ms"], cdf["in_irq_budget_or_exp_us"], color=col, linewidth=2.0,
-                     label=f"{LOCK_LABELS[lk]} in-IRQ budget / exp_D (µs)")
+            axes[1].plot(cdf["time_ms"], cdf["tau_base_us"], color=col, linewidth=1.8,
+                         label="IRQware-C tau_base (µs)")
+            ax1r.plot(cdf["time_ms"], cdf["in_irq_budget_or_exp_us"], color="#8c2d04", linestyle=":",
+                      linewidth=1.6, alpha=0.9, label="IRQware-C EWMA exp_D (µs, right)")
+        else:
+            axes[1].plot(cdf["time_ms"], cdf["tau_base_us"], color=col, linestyle="--", alpha=0.75,
+                         linewidth=1.5, label="IRQware-D tau_base (µs)")
+            axes[1].plot(cdf["time_ms"], cdf["in_irq_budget_or_exp_us"], color=col, linewidth=2.0,
+                         label="IRQware-D in-IRQ budget (µs)")
+
+    ax1r.axhline(cpark_us, color="#c0392b", linestyle="-.", linewidth=1.0, alpha=0.7, label=f"C_park={cpark_us:.0f}µs")
+    ax1r.set_ylabel("IRQware-C Expected IRQ D (µs)", color="#8c2d04")
+    ax1r.grid(False)
 
     axes[0].set_ylabel("IRQ Pressure (%)")
-    axes[0].set_title("(a) CPU 0 SoftIRQ Telemetry (10 ms Control Plane)")
+    axes[0].set_title(f"(a) CPU 0 SoftIRQ Telemetry (10 ms Control Plane, cs={cs_exp4}µs)")
     axes[0].legend(loc="upper left", frameon=True)
 
-    axes[1].set_ylabel("Budget / Expected IRQ (µs)")
-    axes[1].set_title("(b) Online Policy Adaptation: Binary Cliff (D) vs Smooth EWMA Decay (C)")
-    axes[1].legend(ncol=2, loc="upper right", frameon=True)
+    axes[1].set_ylabel("Spin Budget (µs)")
+    axes[1].set_title("(b) Online Policy Adaptation: Spin Budget (left) vs EWMA Expected IRQ D (right)")
+    h1, l1 = axes[1].get_legend_handles_labels()
+    h2, l2 = ax1r.get_legend_handles_labels()
+    axes[1].legend(h1 + h2, l1 + l2, ncol=2, loc="upper right", frameon=True, fontsize=8.0)
 
-    # Row 3: Rolling 250ms Lock Wait P99 from samples.csv
     for lk in ("ttas", "flexguard", "irqware_d", "irqware_c"):
         rows = sub[sub["lock"] == lk]
         if rows.empty:
@@ -460,7 +523,7 @@ def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> boo
     axes[2].set_title("(c) Rolling 250 ms Lock Wait P99 Across 0% <-> Heavy Step Transitions")
     axes[2].legend(ncol=4, frameon=True)
 
-    fig.suptitle("Fig 4. Exp 4 — Dynamic ON/OFF Step Adaptation (12 s, 3 s Toggle)", y=1.01)
+    fig.suptitle(f"Fig 4. Exp 4 — Dynamic ON/OFF Step Adaptation (12 s, 3 s Toggle, cs={cs_exp4}µs)", y=1.01)
     fig.tight_layout()
     out = fig_dir / "fig4_dynamic_step.png"
     fig.savefig(out, bbox_inches="tight")
@@ -469,23 +532,23 @@ def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path) -> boo
     return True
 
 
-def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir: Path) -> bool:
-    sub = df[df["exp"].isin([2, 3]) & df["lock"].isin(["irqware_d", "irqware_c"])].copy()
+def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir: Path, main_cs: int) -> bool:
+    sub = df[df["exp"].isin([2, 3]) & df["lock"].isin(["irqware_d", "irqware_c"]) & (df["cond"] != "fifo99")].copy()
     if sub.empty:
         print("[skip] fig5_discrete_vs_continuous.png (no irqware_d/c Exp 2/3 rows)")
         return False
 
-    conds = [c for c in ("none", "short", "boundary", "heavy") if c in sub["cond"].unique()]
-    cs_list = [c for c in (5, 20, 80) if c in sub["cs_us"].unique()]
-    if not conds:
+    conds = ordered_conds(sub["cond"].dropna().unique().tolist())
+    cs_list = sorted(int(c) for c in sub["cs_us"].dropna().unique())
+    if not conds or not cs_list:
         return False
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.0))
+    cs_main = main_cs if main_cs in cs_list else cs_list[len(cs_list) // 2]
+    s_main = sub[sub["cs_us"] == cs_main]
+    main_conds = ordered_conds(s_main["cond"].dropna().unique().tolist())
 
-    # Top row: across conditions at cs=20 (or first available cs)
-    cs_main = 20 if 20 in cs_list else cs_list[0]
-    s20 = sub[sub["cs_us"] == cs_main]
-    x = np.arange(len(conds))
+    fig, axes = plt.subplots(2, 2, figsize=(12.8, 8.2))
+    x = np.arange(len(main_conds))
     w = 0.35
 
     for ax, col, scale, ylabel, title in (
@@ -494,21 +557,20 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
     ):
         for li, lk in enumerate(("irqware_d", "irqware_c")):
             meds, lo, hi = [], [], []
-            for cond in conds:
-                m, l_e, h_e = med_iqr(s20[(s20["cond"] == cond) & (s20["lock"] == lk)][col] * scale)
+            for cond in main_conds:
+                m, l_e, h_e = med_iqr(s_main[(s_main["cond"] == cond) & (s_main["lock"] == lk)][col] * scale)
                 meds.append(m)
                 lo.append(l_e)
                 hi.append(h_e)
             ax.bar(x + (li - 0.5) * w, meds, w, yerr=[lo, hi], capsize=2,
                    label=LOCK_LABELS[lk], color=LOCK_COLORS[lk])
         ax.set_xticks(x)
-        ax.set_xticklabels([c.capitalize() for c in conds])
+        ax.set_xticklabels([c.capitalize() for c in main_conds])
         ax.set_ylabel(ylabel)
         ax.set_title(title)
         ax.legend(frameon=True)
 
-    # Bottom-left: Wait P99 across cs_us at Boundary (fallback to Heavy)
-    target_cond = "boundary" if "boundary" in conds else conds[-1]
+    target_cond = "boundary" if "boundary" in conds else ("heavy" if "heavy" in conds else conds[-1])
     sb = sub[sub["cond"] == target_cond]
     xc = np.arange(len(cs_list))
     ax = axes[1, 0]
@@ -522,19 +584,18 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
         ax.bar(xc + (li - 0.5) * w, meds, w, yerr=[lo, hi], capsize=2,
                label=LOCK_LABELS[lk], color=LOCK_COLORS[lk])
     ax.set_xticks(xc)
-    ax.set_xticklabels([f"cs={c}µs" for c in cs_list])
+    ax.set_xticklabels([f"{c}µs" for c in cs_list])
     ax.set_ylabel("Lock Wait P99 (µs)")
     ax.set_title(f"(c) Wait P99 Across CS Lengths ({target_cond.capitalize()} IRQ)")
     ax.legend(frameon=True)
 
-    # Bottom-right: Waiter vol_csw (L1..L3 parks) from per_core.csv
     ax = axes[1, 1]
     if pc_df is not None and not pc_df.empty:
         waiters = pc_df[pc_df["core"].isin([1, 2, 3])].groupby("tag")["vol_csw"].sum().reset_index()
-        merged = s20.merge(waiters, on="tag", how="left")
+        merged = s_main.merge(waiters, on="tag", how="left")
         for li, lk in enumerate(("irqware_d", "irqware_c")):
             meds, lo, hi = [], [], []
-            for cond in conds:
+            for cond in main_conds:
                 m, l_e, h_e = med_iqr(merged[(merged["cond"] == cond) & (merged["lock"] == lk)]["vol_csw"])
                 meds.append(m)
                 lo.append(l_e)
@@ -542,7 +603,7 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
             ax.bar(x + (li - 0.5) * w, meds, w, yerr=[lo, hi], capsize=2,
                    label=LOCK_LABELS[lk], color=LOCK_COLORS[lk])
         ax.set_xticks(x)
-        ax.set_xticklabels([c.capitalize() for c in conds])
+        ax.set_xticklabels([c.capitalize() for c in main_conds])
         ax.set_ylabel("Total Waiter Parks (L1..L3 vol_csw)")
         ax.set_title(f"(d) Voluntary Parks (L1..L3) @ cs={cs_main}µs")
         ax.legend(frameon=True)
@@ -558,9 +619,150 @@ def plot_fig5_ablation(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir:
     return True
 
 
+def plot_fig6_pareto_frontier(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> bool:
+    """
+    Fig 6. Multi-Regime Pareto Frontier Analysis across all (cs_us, burst) points:
+      (a) Normalized Lock Throughput (% of TTAS) vs BG CPU (%) across ALL (cs, burst) cells + Global Pareto Front
+      (b) Lock Throughput (k ops/s) vs Wait Tail P99 (µs) @ main_cs (under IRQ) + Pareto Front
+      (c) Burst-Intensity Trajectory @ main_cs (none -> light -> short -> med -> boundary -> heavy -> extreme)
+      (d) CS-Length Trajectory @ Boundary/Heavy IRQ (3 -> 8 -> 12 -> 16 -> 25 -> 60 µs)
+    """
+    sub = df[df["exp"].isin([2, 3]) & (df["cond"] != "fifo99")].copy()
+    if sub.empty:
+        print("[skip] fig6_pareto_frontier.png (no Exp 2/3 rows)")
+        return False
+
+    agg = sub.groupby(["cs_us", "cond", "lock"])[
+        ["total_lock_ops_s", "avg_bg_cpu_pct", "p50_wait_ns", "p99_wait_ns"]
+    ].median().reset_index()
+
+    # Normalize lock throughput within each (cs_us, cond) cell relative to max (typically TTAS)
+    max_per_cell = agg.groupby(["cs_us", "cond"])["total_lock_ops_s"].transform("max")
+    agg["norm_lock_pct"] = 100.0 * agg["total_lock_ops_s"] / np.maximum(max_per_cell, 1e-6)
+
+    # Identify per-cell Pareto optimality (maximizing total_lock_ops_s & avg_bg_cpu_pct)
+    agg["is_pareto_cell"] = False
+    for (cs, cond), grp in agg.groupby(["cs_us", "cond"]):
+        mask = pareto_mask_max_max(grp["total_lock_ops_s"].to_numpy(), grp["avg_bg_cpu_pct"].to_numpy())
+        agg.loc[grp.index, "is_pareto_cell"] = mask
+
+    agg.to_csv(fig_dir / "pareto_points.csv", index=False)
+    print(f"[ok] {fig_dir / 'pareto_points.csv'}")
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 9.4))
+
+    # (a) All IRQ points: Normalized Lock Throughput (%) vs BG CPU (%) + Global Pareto Frontier
+    ax = axes[0, 0]
+    irq_pts = agg[agg["cond"] != "none"].copy()
+    if irq_pts.empty:
+        irq_pts = agg.copy()
+    for lk in LOCK_ORDER:
+        pts = irq_pts[irq_pts["lock"] == lk]
+        if pts.empty:
+            continue
+        sz = 85 if lk in ("irqware_d", "irqware_c") else 48
+        ax.scatter(pts["norm_lock_pct"], pts["avg_bg_cpu_pct"],
+                   s=sz, alpha=0.78, color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk],
+                   edgecolors="black" if lk in ("irqware_d", "irqware_c") else "white",
+                   linewidths=0.6, label=LOCK_LABELS[lk])
+
+    # Global Pareto frontier over all IRQ points
+    gmask = pareto_mask_max_max(irq_pts["norm_lock_pct"].to_numpy(), irq_pts["avg_bg_cpu_pct"].to_numpy())
+    front = irq_pts[gmask].sort_values("norm_lock_pct")
+    if len(front) >= 2:
+        ax.plot(front["norm_lock_pct"], front["avg_bg_cpu_pct"],
+                color="#111111", linestyle="--", linewidth=1.8, label="Pareto Frontier")
+    ax.set_xlabel("Relative Lock Throughput (% of Cell Max)")
+    ax.set_ylabel("Avg BG Worker CPU Preservation (%)")
+    ax.set_title(f"(a) Global Pareto Space Across All IRQ Regimes ({len(irq_pts)} pts)")
+    ax.set_xlim(0, 108)
+    ax.set_ylim(-3, max(70, float(irq_pts["avg_bg_cpu_pct"].max()) + 6))
+    ax.legend(ncol=2, frameon=True, loc="lower left", fontsize=8.0)
+
+    # (b) Throughput vs Tail Latency (P99 Wait) @ main_cs under IRQ (upper-left = better)
+    ax = axes[0, 1]
+    s_main_irq = agg[(agg["cs_us"] == main_cs) & (agg["cond"] != "none")].copy()
+    if s_main_irq.empty:
+        s_main_irq = irq_pts.copy()
+    for lk in LOCK_ORDER:
+        pts = s_main_irq[s_main_irq["lock"] == lk]
+        if pts.empty:
+            continue
+        sz = 95 if lk in ("irqware_d", "irqware_c") else 55
+        ax.scatter(pts["p99_wait_ns"] / 1e3, pts["total_lock_ops_s"] / 1e3,
+                   s=sz, alpha=0.82, color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk],
+                   edgecolors="black" if lk in ("irqware_d", "irqware_c") else "white",
+                   linewidths=0.6, label=LOCK_LABELS[lk])
+    # Pareto front: minimize p99_wait_ns (-p99), maximize total_lock_ops_s
+    tmask = pareto_mask_max_max(-s_main_irq["p99_wait_ns"].to_numpy(), s_main_irq["total_lock_ops_s"].to_numpy())
+    tfront = s_main_irq[tmask].sort_values("p99_wait_ns")
+    if len(tfront) >= 2:
+        ax.plot(tfront["p99_wait_ns"] / 1e3, tfront["total_lock_ops_s"] / 1e3,
+                color="#111111", linestyle="--", linewidth=1.8, label="Pareto Frontier")
+    ax.set_xscale("log")
+    ax.set_xlabel("Lock Wait Tail Latency P99 (µs, Lower = Better)")
+    ax.set_ylabel("Lock Throughput (k ops/s, Higher = Better)")
+    ax.set_title(f"(b) Throughput vs Tail Latency Pareto @ cs={main_cs}µs (Upper-Left = Ideal)")
+    ax.legend(ncol=2, frameon=True, loc="best", fontsize=8.0)
+
+    # (c) Burst-Intensity Trajectory @ main_cs
+    ax = axes[1, 0]
+    s_main = agg[agg["cs_us"] == main_cs]
+    b_order = ordered_conds(s_main["cond"].unique().tolist())
+    for lk in CORE_LOCKS:
+        pts = s_main[s_main["lock"] == lk].set_index("cond").reindex(b_order).dropna()
+        if pts.empty:
+            continue
+        xs = pts["total_lock_ops_s"].to_numpy() / 1e3
+        ys = pts["avg_bg_cpu_pct"].to_numpy()
+        ax.plot(xs, ys, color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk], linewidth=2.0,
+                markersize=7 if lk in ("irqware_d", "irqware_c") else 5.5, label=LOCK_LABELS[lk])
+        # Label endpoints (start=none, end=heaviest) for IRQware-C
+        if lk == "irqware_c" and len(pts) >= 2:
+            ax.annotate(pts.index[0], (xs[0], ys[0]), textcoords="offset points", xytext=(6, 4), fontsize=7.5, color="#8c2d04")
+            ax.annotate(pts.index[-1], (xs[-1], ys[-1]), textcoords="offset points", xytext=(6, -10), fontsize=7.5, color="#8c2d04")
+    ax.set_xlabel("Lock Throughput (k ops/s)")
+    ax.set_ylabel("Avg BG Worker CPU (%)")
+    b_title = f"{b_order[0]} → … → {b_order[-1]}" if len(b_order) >= 2 else (b_order[0] if b_order else "N/A")
+    ax.set_title(f"(c) Burst Trajectory @ cs={main_cs}µs ({b_title})")
+    ax.legend(frameon=True, loc="best")
+
+    # (d) CS-Length Trajectory @ Boundary or Heavy IRQ
+    ax = axes[1, 1]
+    avail_conds = ordered_conds(agg["cond"].unique().tolist())
+    traj_cond = "heavy" if "heavy" in avail_conds else ("boundary" if "boundary" in avail_conds else (avail_conds[-1] if avail_conds else "none"))
+    s_traj = agg[agg["cond"] == traj_cond]
+    cs_order = sorted(int(c) for c in s_traj["cs_us"].unique())
+    for lk in CORE_LOCKS:
+        pts = s_traj[s_traj["lock"] == lk].set_index("cs_us").reindex(cs_order).dropna()
+        if pts.empty:
+            continue
+        xs = pts["norm_lock_pct"].to_numpy()
+        ys = pts["avg_bg_cpu_pct"].to_numpy()
+        ax.plot(xs, ys, color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk], linewidth=2.0,
+                markersize=7 if lk in ("irqware_d", "irqware_c") else 5.5, label=LOCK_LABELS[lk])
+        if lk == "irqware_c":
+            for cs_v, xv, yv in zip(pts.index, xs, ys):
+                ax.annotate(f"{int(cs_v)}µs", (xv, yv), textcoords="offset points", xytext=(5, 4), fontsize=7.5, color="#8c2d04")
+    ax.set_xlabel("Relative Lock Throughput (% of Cell Max)")
+    ax.set_ylabel("Avg BG Worker CPU (%)")
+    cs_title = f"{cs_order[0]} → {cs_order[-1]} µs" if len(cs_order) >= 2 else (f"{cs_order[0]} µs" if cs_order else "N/A")
+    ax.set_title(f"(d) CS-Length Phase Transition @ {traj_cond.capitalize()} IRQ ({cs_title})")
+    ax.set_xlim(0, 108)
+    ax.legend(frameon=True, loc="lower left")
+
+    fig.suptitle("Fig 6. Multi-Regime Pareto Frontier & Spin-to-Park Trajectories", y=1.01)
+    fig.tight_layout()
+    out = fig_dir / "fig6_pareto_frontier.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate Gate 3 publication figures (fig0..fig5)")
-    parser.add_argument("--in_dir", type=str, default="results/gate3")
+    parser = argparse.ArgumentParser(description="Generate Gate 3 publication figures (fig0..fig6 + Pareto)")
+    parser.add_argument("--in_dir", type=str, default="results/try02")
     parser.add_argument("--fig_dir", type=str, default="figures")
     args = parser.parse_args()
 
@@ -579,7 +781,7 @@ def main() -> int:
 
     summary_path = in_dir / "summary.csv"
     if not summary_path.exists():
-        print(f"[warn] {summary_path} not found; skipping fig1..fig5.")
+        print(f"[warn] {summary_path} not found; skipping fig1..fig6.")
         return 0
 
     df = pd.read_csv(summary_path)
@@ -588,10 +790,12 @@ def main() -> int:
     df["cond"] = [p[1] for p in parsed]
     df["rep"] = [p[3] for p in parsed]
 
+    main_cs = detect_main_cs(df, meta)
+    print(f"[plot] Detected main_cs_us={main_cs}, cs_values={sorted(int(v) for v in df['cs_us'].dropna().unique())}")
+
     pc_path = in_dir / "per_core.csv"
     pc_df = pd.read_csv(pc_path) if pc_path.exists() else None
 
-    # Save aggregated median summary table for quick inspection / paper tables
     valid = df.dropna(subset=["exp", "cond"])
     if not valid.empty:
         agg_cols = ["total_lock_ops_s", "total_bg_ops_s", "avg_bg_cpu_pct",
@@ -602,13 +806,15 @@ def main() -> int:
 
     if plot_fig1_mgf(df, in_dir, fig_dir):
         generated += 1
-    if plot_fig2_main_7locks(df, fig_dir):
+    if plot_fig2_main_7locks(df, fig_dir, main_cs):
         generated += 1
-    if plot_fig3_heatmap(df, fig_dir):
+    if plot_fig3_heatmap(df, fig_dir, meta):
         generated += 1
-    if plot_fig4_dynamic_step(df, in_dir, fig_dir):
+    if plot_fig4_dynamic_step(df, in_dir, fig_dir, meta):
         generated += 1
-    if plot_fig5_ablation(df, pc_df, fig_dir):
+    if plot_fig5_ablation(df, pc_df, fig_dir, main_cs):
+        generated += 1
+    if plot_fig6_pareto_frontier(df, fig_dir, main_cs):
         generated += 1
 
     print(f"\n[plot] Generated {generated} figure(s) in {fig_dir}/")

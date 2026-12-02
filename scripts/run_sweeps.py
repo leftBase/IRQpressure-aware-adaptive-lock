@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Gate 3 Automated Experimental Sweep Orchestrator (SPEC v5: Exp 0..4).
+Gate 3 Automated Experimental Sweep Orchestrator (SPEC v5: Exp 0..4 + Dense 2D Pareto Grid).
 
 Presets:
-  --preset quick     (~2 min)  : duration=2s, reps=1, Exp 0 + Exp 1/2 core subset
-  --preset standard  (~25 min) : duration=5s, reps=3, full Exp 0..4 (deduplicated Exp 2/3)
-  --preset full      (~45 min) : duration=5s, reps=5, publication dataset (median + IQR)
+  --preset quick     (~2.5 min) : duration=2s, reps=1, smoke test across Exp 0..4 + Pareto
+  --preset standard  (~28 min)  : Exp 1/2 (dur=5s, reps=3) + Exp 3 dense 6x7 Pareto grid (dur=3s, reps=1) + Exp 4
+  --preset pareto    (~19 min)  : Dense 6 cs_us x 7 burst regimes (42 cells x 5 locks, dur=3s, reps=2)
+  --preset full      (~55 min)  : Full publication dataset (dur=5s, reps=3 across all 42 cells + Exp 1/2/4)
 
 Partial re-runs (overwrites only matching tags without wiping other runs):
   --only-exp <0|1|2|3|4>
@@ -13,8 +14,8 @@ Partial re-runs (overwrites only matching tags without wiping other runs):
 
 Usage (inside Ubuntu VM as root):
   cd /home/clyde/irqlock
-  sudo python3 scripts/run_sweeps.py --preset quick --cpark_us 18
-  sudo python3 scripts/run_sweeps.py --preset standard --cpark_us 18
+  sudo python3 scripts/run_sweeps.py --preset quick --cpark_us 18 --out_dir results/try02_quick
+  sudo python3 scripts/run_sweeps.py --preset standard --cpark_us 18 --out_dir results/try02
 """
 
 import argparse
@@ -36,6 +37,8 @@ ALL_7_LOCKS = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d",
 CORE_5_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
 QUICK_4_LOCKS = ["ttas", "flexguard", "irqware_d", "irqware_c"]
 
+BURST_ORDER = ["none", "light", "short", "med", "boundary", "heavy", "extreme"]
+
 
 def parse_pair(spec: str, flag: str) -> Tuple[int, int]:
     parts = spec.split(":")
@@ -45,6 +48,21 @@ def parse_pair(spec: str, flag: str) -> Tuple[int, int]:
     if k <= 0 or gap < 0:
         raise ValueError(f"{flag} requires K>0 and GAP_US>=0, got '{spec}'")
     return k, gap
+
+
+def parse_int_list(spec: str, flag: str) -> List[int]:
+    vals = []
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        v = int(tok)
+        if v <= 0:
+            raise ValueError(f"{flag} requires positive integers, got '{spec}'")
+        vals.append(v)
+    if not vals:
+        raise ValueError(f"{flag} cannot be empty")
+    return sorted(set(vals))
 
 
 def preflight_rt_and_fair_server() -> None:
@@ -232,57 +250,83 @@ def run_single_bench(
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     for line in proc.stdout.splitlines():
-        if line.startswith(("[bench]", "  throughput:", "  wait_ns:", "  ebpf_cpu0:")):
+        if line.startswith(("[calibration]", "[bench]", "  throughput:", "  wait_ns:", "  cpu0_hold:", "  ebpf_cpu0:")):
             print(line)
+    if proc.stderr:
+        for line in proc.stderr.splitlines():
+            if "[WARN]" in line or "FATAL" in line:
+                print(line, file=sys.stderr)
 
 
 def build_sweep_plan(
     preset: str,
     only_exp: Optional[int],
     only_lock: Optional[str],
+    main_cs_us: int,
+    cs_grid: List[int],
     profiles: Dict[str, Tuple[int, int]],
     exp1_profiles: Dict[str, Tuple[int, int]],
 ) -> List[Dict]:
-    """Construct deduplicated list of benchmark jobs across Exp 1..4."""
+    """Construct deduplicated list of benchmark jobs across Exp 1..4 + dense 2D Pareto grid."""
     if preset == "quick":
         dur, warmup_ms, reps, exp4_dur = 2, 300, 1, 8
+        exp3_dur, exp3_reps = 2, 1
         exp1_conds = ["paced", "heavy"]
-        exp2_conds = ["none", "heavy"]
+        exp2_conds = ["none", "short", "heavy", "fifo99"]
         exp2_locks = QUICK_4_LOCKS
-        include_exp3 = False
-        include_exp4 = False
+        exp3_cs_list = sorted(set([5, main_cs_us, 25]))
+        exp3_bursts = ["none", "short", "heavy"]
+        exp3_locks = QUICK_4_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
+    elif preset == "pareto":
+        dur, warmup_ms, reps, exp4_dur = 3, 400, 2, 12
+        exp3_dur, exp3_reps = 3, 2
+        exp1_conds = []
+        exp2_conds = []
+        exp2_locks = CORE_5_LOCKS
+        exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
+        exp3_bursts = BURST_ORDER
+        exp3_locks = CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4 = False, False, True, False
     elif preset == "standard":
         dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
+        exp3_dur, exp3_reps = 3, 1
         exp1_conds = ["paced", "med", "heavy"]
-        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_conds = ["none", "light", "short", "med", "boundary", "heavy", "fifo99"]
         exp2_locks = ALL_7_LOCKS
-        include_exp3 = True
-        include_exp4 = True
+        exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
+        exp3_bursts = BURST_ORDER
+        exp3_locks = CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
     else:  # full
-        dur, warmup_ms, reps, exp4_dur = 5, 500, 5, 12
+        dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
+        exp3_dur, exp3_reps = 5, 3
         exp1_conds = ["paced", "med", "heavy"]
-        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_conds = ["none", "light", "short", "med", "boundary", "heavy", "extreme", "fifo99"]
         exp2_locks = ALL_7_LOCKS
-        include_exp3 = True
-        include_exp4 = True
+        exp3_cs_list = sorted(set(cs_grid + [main_cs_us]))
+        exp3_bursts = BURST_ORDER
+        exp3_locks = CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4 = True, True, True, True
 
     jobs: List[Dict] = []
 
-    # Exp 1: MGF Proof (Equal Avg PPS: Paced vs Med vs Heavy Burst)
-    if only_exp in (None, 1):
+    # Exp 1: MGF Proof (Equal Avg PPS: Paced vs Med vs Heavy Burst at main_cs_us)
+    if include_exp1 and only_exp in (None, 1):
         for cond in exp1_conds:
             k, gap = exp1_profiles[cond]
             for lock in ("ttas", "irqware_c"):
                 for rep in range(1, reps + 1):
                     jobs.append({
                         "exp": 1, "cond": cond, "lock": lock, "mode": "veth",
-                        "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                        "cs_us": main_cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
                         "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
-                        "tag": f"exp1_{cond}_cs20_{lock}_r{rep}",
+                        "tag": f"exp1_{cond}_cs{main_cs_us}_{lock}_r{rep}",
                     })
 
-    # Exp 2: Main Head-to-Head (All 7 Locks @ cs_us=20 across 0%, Short, Boundary, Heavy + Mode A)
-    if only_exp in (None, 2):
+    # Exp 2: Main Head-to-Head (All 7 Locks @ main_cs_us across burst levels + Mode A)
+    covered_by_exp2 = set()
+    if include_exp2 and only_exp in (None, 2):
         for cond in exp2_conds:
             for lock in exp2_locks:
                 for rep in range(1, reps + 1):
@@ -295,37 +339,42 @@ def build_sweep_plan(
                         k, gap = profiles[cond]
                     jobs.append({
                         "exp": 2, "cond": cond, "lock": lock, "mode": mode,
-                        "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                        "cs_us": main_cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
                         "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
-                        "tag": f"exp2_{cond}_cs20_{lock}_r{rep}",
+                        "tag": f"exp2_{cond}_cs{main_cs_us}_{lock}_r{rep}",
                     })
+                covered_by_exp2.add((main_cs_us, cond, lock))
 
-    # Exp 3: 2D Break-even Heatmap (cs_us in {5, 80}; cs_us=20 deduplicated from Exp 2!)
+    # Exp 3: Rich 2D Break-even Heatmap & Pareto Frontier Grid (deduplicated against Exp 2!)
+    # Group by (burst, cs_us) so udp_burst_sender restarts are minimized!
     if include_exp3 and only_exp in (None, 3):
-        for cs_us in (5, 80):
-            for cond in ("none", "short", "boundary", "heavy"):
-                mode = "none" if cond == "none" else "veth"
-                k, gap = (0, 0) if cond == "none" else profiles[cond]
-                for lock in CORE_5_LOCKS:
-                    for rep in range(1, reps + 1):
+        for cond in exp3_bursts:
+            mode = "none" if cond == "none" else "veth"
+            k, gap = (0, 0) if cond == "none" else profiles[cond]
+            for cs_us in exp3_cs_list:
+                for lock in exp3_locks:
+                    if (cs_us, cond, lock) in covered_by_exp2 and only_exp is None:
+                        continue
+                    for rep in range(1, exp3_reps + 1):
                         jobs.append({
                             "exp": 3, "cond": cond, "lock": lock, "mode": mode,
-                            "cs_us": cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                            "cs_us": cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp3_dur,
                             "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
                             "tag": f"exp3_{cond}_cs{cs_us}_{lock}_r{rep}",
                         })
 
-    # Exp 4: Dynamic Step Online Adaptation (12s, 3s ON/OFF toggle)
+    # Exp 4: Dynamic Step Online Adaptation (12s, 3s ON/OFF toggle @ main_cs_us < C_park!)
     if include_exp4 and only_exp in (None, 4):
         k_heavy, gap_heavy = profiles["heavy"]
-        exp4_reps = 1 if preset == "standard" else min(reps, 3)
-        for lock in CORE_5_LOCKS:
+        exp4_locks = QUICK_4_LOCKS if preset == "quick" else CORE_5_LOCKS
+        exp4_reps = 1 if preset in ("quick", "standard") else min(reps, 3)
+        for lock in exp4_locks:
             for rep in range(1, exp4_reps + 1):
                 jobs.append({
-                    "exp": 4, "cond": "step_heavy", "lock": lock, "mode": "veth",
-                    "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp4_dur,
+                    "exp": 4, "cond": "step", "lock": lock, "mode": "veth",
+                    "cs_us": main_cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp4_dur,
                     "burst_pkts": k_heavy, "gap_us": gap_heavy, "step_sec": 3, "rep": rep,
-                    "tag": f"exp4_step_cs20_{lock}_r{rep}",
+                    "tag": f"exp4_step_cs{main_cs_us}_{lock}_r{rep}",
                 })
 
     if only_lock is not None:
@@ -334,15 +383,20 @@ def build_sweep_plan(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gate 3 Experimental Sweep Orchestrator (SPEC v5 Exp 0..4)")
-    parser.add_argument("--preset", choices=["quick", "standard", "full"], default="quick")
+    parser = argparse.ArgumentParser(description="Gate 3 Experimental Sweep Orchestrator (SPEC v5 + Dense Pareto)")
+    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "full"], default="quick")
     parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4], default=None)
     parser.add_argument("--only-lock", choices=ALL_7_LOCKS, default=None)
     parser.add_argument("--cpark_us", type=int, default=None, help="Override calibrated C_park in us (default: auto from Exp 0)")
-    parser.add_argument("--out_dir", type=str, default="results/gate3")
+    parser.add_argument("--main_cs_us", type=int, default=12, help="Main cs_us for Exp 1/2/4 (default: 12us < C_park=18us)")
+    parser.add_argument("--cs_grid", type=str, default="3,8,12,16,25,60", help="Comma-separated cs_us grid for Exp 3 Pareto")
+    parser.add_argument("--out_dir", type=str, default="results/try02")
+    parser.add_argument("--light", type=str, default="10:400", help="Light burst K:GAP_US")
     parser.add_argument("--short", type=str, default="25:300", help="Short burst K:GAP_US (D < C_park)")
+    parser.add_argument("--med", type=str, default="75:450", help="Medium burst K:GAP_US")
     parser.add_argument("--boundary", type=str, default="150:600", help="Boundary burst K:GAP_US (D ~ C_park)")
-    parser.add_argument("--heavy", type=str, default="300:1200", help="Heavy burst K:GAP_US (D >> C_park)")
+    parser.add_argument("--heavy", type=str, default="300:1200", help="Heavy burst K:GAP_US (D > C_park)")
+    parser.add_argument("--extreme", type=str, default="450:1400", help="Extreme burst K:GAP_US (D >> C_park)")
     parser.add_argument("--exp1-paced", type=str, default="15:100", help="Exp 1 Paced K:GAP_US (150k pps)")
     parser.add_argument("--exp1-med", type=str, default="60:400", help="Exp 1 Med K:GAP_US (150k pps)")
     parser.add_argument("--exp1-heavy", type=str, default="240:1600", help="Exp 1 Heavy K:GAP_US (150k pps)")
@@ -350,25 +404,32 @@ def main() -> int:
     args = parser.parse_args()
 
     profiles = {
+        "light": parse_pair(args.light, "--light"),
         "short": parse_pair(args.short, "--short"),
+        "med": parse_pair(args.med, "--med"),
         "boundary": parse_pair(args.boundary, "--boundary"),
         "heavy": parse_pair(args.heavy, "--heavy"),
+        "extreme": parse_pair(args.extreme, "--extreme"),
     }
     exp1_profiles = {
         "paced": parse_pair(args.exp1_paced, "--exp1-paced"),
         "med": parse_pair(args.exp1_med, "--exp1-med"),
         "heavy": parse_pair(args.exp1_heavy, "--exp1-heavy"),
     }
+    cs_grid = parse_int_list(args.cs_grid, "--cs_grid")
 
-    jobs = build_sweep_plan(args.preset, args.only_exp, args.only_lock, profiles, exp1_profiles)
-    est_sec = sum(j["dur"] + (j["warmup_ms"] / 1000.0) + 0.6 for j in jobs)
+    jobs = build_sweep_plan(
+        args.preset, args.only_exp, args.only_lock, args.main_cs_us, cs_grid, profiles, exp1_profiles
+    )
+    est_sec = sum(j["dur"] + (j["warmup_ms"] / 1000.0) + 0.65 for j in jobs)
     print(f"[sweep] preset={args.preset} jobs={len(jobs)} est_time={est_sec/60.0:.1f} min out_dir={args.out_dir}")
-    print(f"[sweep] Mode B profiles: short={profiles['short']} boundary={profiles['boundary']} heavy={profiles['heavy']}")
+    print(f"[sweep] main_cs_us={args.main_cs_us} cs_grid={cs_grid}")
+    print(f"[sweep] Mode B profiles: " + " ".join(f"{k}={v}" for k, v in profiles.items()))
     print(f"[sweep] Exp 1 MGF profiles: paced={exp1_profiles['paced']} med={exp1_profiles['med']} heavy={exp1_profiles['heavy']}")
 
     if args.dry_run:
         for idx, j in enumerate(jobs, 1):
-            print(f"  {idx:3d}. {j['tag']} (exp={j['exp']} mode={j['mode']} cs={j['cs_us']} K={j['burst_pkts']} gap={j['gap_us']} step={j['step_sec']})")
+            print(f"  {idx:3d}. {j['tag']} (exp={j['exp']} mode={j['mode']} cs={j['cs_us']} K={j['burst_pkts']} gap={j['gap_us']} dur={j['dur']}s step={j['step_sec']})")
         return 0
 
     if os.geteuid() != 0:
@@ -410,6 +471,8 @@ def main() -> int:
     meta.update({
         "preset": args.preset,
         "cpark_used_us": cpark_us,
+        "main_cs_us": args.main_cs_us,
+        "cs_grid": cs_grid,
         "profiles": {k: list(v) for k, v in profiles.items()},
         "exp1_profiles": {k: list(v) for k, v in exp1_profiles.items()},
         "updated_epoch": time.time(),
@@ -424,7 +487,7 @@ def main() -> int:
     active_sender_cfg: Optional[Tuple[int, int, int]] = None
 
     for idx, j in enumerate(jobs, 1):
-        print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us) ---")
+        print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us dur={j['dur']}s) ---")
         if j["mode"] == "veth":
             if j["step_sec"] > 0:
                 # Exp 4: restart sender fresh per run so ON/OFF step timer aligns with bench measure phase.
@@ -461,7 +524,7 @@ def main() -> int:
     veth.teardown()
     elapsed_min = (time.time() - t_start) / 60.0
     print(f"\n[sweep] COMPLETED {len(jobs)} runs in {elapsed_min:.2f} min -> {out_dir}")
-    print(f"[sweep] Next: python3 scripts/plot_results.py --in_dir {args.out_dir} --fig_dir figures")
+    print(f"[sweep] Next: python3 scripts/plot_results.py --in_dir {args.out_dir} --fig_dir figures_try02")
     return 0
 
 

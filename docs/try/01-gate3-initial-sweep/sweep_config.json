@@ -1,0 +1,36 @@
+{
+  "cpark_median_us": 17.813,
+  "cpark_mean_us": 20.261,
+  "cpark_p99_us": 46.349,
+  "cpark_used_us": 18,
+  "preset": "standard",
+  "profiles": {
+    "short": [
+      25,
+      300
+    ],
+    "boundary": [
+      150,
+      600
+    ],
+    "heavy": [
+      300,
+      1200
+    ]
+  },
+  "exp1_profiles": {
+    "paced": [
+      15,
+      100
+    ],
+    "med": [
+      60,
+      400
+    ],
+    "heavy": [
+      240,
+      1600
+    ]
+  },
+  "updated_epoch": 1796215092.9505887
+}

@@ -11,7 +11,10 @@ Linux (Ubuntu 24.04 VM, 6 vCPUs: CPU 0..5) 환경에서 IRQ/SoftIRQ 선점이 �
 - **단계별 가이드 (Gate별 폴더 정리)**
   - **Gate 1 (완료 ✅)**: [docs/gate1/00-setup-roadmap.md](docs/gate1/00-setup-roadmap.md) (`00`~`05`: VM 세팅, RT Throttling 해제, WSL2 빌드·주입, Gate 1 검증 통과)
   - **Gate 2 (완료 ✅)**: [docs/gate2/00-gate2-roadmap.md](docs/gate2/00-gate2-roadmap.md) (`00`~`05`: eBPF + `veth` SoftIRQ + Control Plane + 7종 락 검증 통과, Extra 연구노트)
-  - **Gate 3 (구현 완료 — 실행 대기)**: [docs/gate3/00-gate3-roadmap-and-guide.md](docs/gate3/00-gate3-roadmap-and-guide.md) (SPEC v5 A군·B-1 반영 + `run_sweeps.py` Exp 0~4 + `plot_results.py` 6종 논문 그래프)
+  - **Gate 3 (실행 & 스윕 아카이브)**:
+    - [docs/gate3/00-gate3-roadmap-and-guide.md](docs/gate3/00-gate3-roadmap-and-guide.md): Gate 3 최초 실행 가이드 (Try 01)
+    - [docs/gate3/02-try02-rebuild-and-pareto-guide.md](docs/gate3/02-try02-rebuild-and-pareto-guide.md): **Try 02 무지성 재빌드 & `6×7` 밀집 파레토 스윕 가이드**
+    - [docs/try/README.md](docs/try/README.md): **회차별 스윕 아카이브 (`try/01`, `try/02`, ...)** — 휴리스틱, 입력 변수, 그래프, 포스트모템 영구 보관
 
 ## 디렉터리 구조 (현재: Gate 2 구현 완료)
 
