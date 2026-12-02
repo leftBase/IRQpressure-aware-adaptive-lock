@@ -19,35 +19,56 @@ typedef uint64_t exp_u64;
 
 #define IRQ_STATS_MAX_CPUS 16
 #define FG_NUM_WORKERS 4
+#define IRQ_DUR_RING_SIZE 64
+#define IRQ_DUR_RING_MASK (IRQ_DUR_RING_SIZE - 1)
 
-/* Bitmask values for irq_cpu_stats.in_irq_mask (SPEC v4 §5). */
+/* Bitmask values for irq_cpu_stats.in_irq_mask (SPEC v5 §5). */
 #define IRQ_MASK_HARDIRQ (1u << 0)
 #define IRQ_MASK_SOFTIRQ (1u << 1)
+#define IRQ_VEC_NONE 0xFFFFFFFFu
 
 /*
  * Map 1 (irq_stats_map): BPF_MAP_TYPE_ARRAY (max_entries = 16, BPF_F_MMAPABLE).
- * 64-byte aligned (sizeof == 128) to avoid cross-CPU false sharing.
+ * SPEC v5 (A-3): Strict 64B Hot/Cold cache-line split (sizeof == 128):
+ *   - Cache line 0 [0..63]   (HOT) : Data Plane reads ONLY these fields on contention.
+ *   - Cache line 1 [64..127] (COLD): Control Plane reads every 10 ms on CPU 4.
  * Timestamps use bpf_ktime_get_ns() == CLOCK_MONOTONIC in user space.
  */
 
- // 구조체 시작주소와 전체크기를 64바이트의 배수로 정렬해 구조체 정의 - cpu 캐시라인 1칸 크기 64비트
- // 1. irq_cpu_stats 구조체 정의 - 128 바이트
- // 2. fg_worker_slot 구조체 정의
- // 3. fg_state 구조체 정의 - 128 바이트
- //  cpu가 동시에 같은 캐시라인을 건드려 False Sharing이 발생하는 것을 방지하기 위해 64바이트 정렬
+ // 구조체 시작주소와 전체크기를 64바이트의 배수로 정렬해 구조체 정의 - cpu 캐시라인 1칸 크기 64바이트
+ // 1. irq_cpu_stats 구조체 정의 - 128 바이트 (Hot 64B + Cold 64B 분리)
+ // 2. irq_dur_ring 구조체 정의 - 320 바이트 (Gate 4 MRL 비침습 확장 슬롯)
+ // 3. fg_worker_slot / fg_state 구조체 정의 - 128 바이트
+ // cpu가 동시에 같은 캐시라인을 건드려 False Sharing이 발생하는 것을 방지하기 위해 64바이트 정렬
 struct irq_cpu_stats {
-    exp_u32 in_irq_mask;           /* bit 0 = Hard IRQ active, bit 1 = SoftIRQ active */
-    exp_u32 _pad;
-    exp_u64 hardirq_start_ns;
-    exp_u64 hardirq_total_ns;
-    exp_u64 hardirq_cnt;
-    exp_u64 softirq_start_ns;
-    exp_u64 softirq_total_ns;
-    exp_u64 softirq_cnt;
-    exp_u64 softirq_sum_sq_us;     /* sum of D_us^2 for 2nd moment E[D^2] */
-    exp_u64 softirq_max_ns;
-    exp_u64 sched_switch_cnt;
-    exp_u64 ksoftirqd_switch_cnt;  /* incremented when next_comm starts with "ksoftirqd" */
+    /* --- Cache Line 0 (HOT: 64 bytes, Data Plane fast-path) --- */
+    exp_u32 in_irq_mask;           /* offset 0:  bit 0 = Hard IRQ, bit 1 = SoftIRQ */
+    exp_u32 cur_softirq_vec;       /* offset 4:  active softirq vec (e.g. 3=NET_RX) or IRQ_VEC_NONE */
+    exp_u64 hardirq_start_ns;      /* offset 8:  active Hard IRQ start timestamp */
+    exp_u64 softirq_start_ns;      /* offset 16: active SoftIRQ start timestamp */
+    exp_u64 _hot_pad[5];           /* offset 24..63: isolates hot fields onto cache line 0 */
+
+    /* --- Cache Line 1 (COLD: 64 bytes, Control Plane 10ms) --- */
+    exp_u64 hardirq_total_ns;      /* offset 64 */
+    exp_u64 hardirq_cnt;           /* offset 72 */
+    exp_u64 softirq_total_ns;      /* offset 80 */
+    exp_u64 softirq_cnt;           /* offset 88 */
+    exp_u64 softirq_sum_sq_us;     /* offset 96:  sum of D_us^2 for 2nd moment E[D^2] */
+    exp_u64 softirq_max_ns;        /* offset 104 */
+    exp_u64 sched_switch_cnt;      /* offset 112 */
+    exp_u64 ksoftirqd_switch_cnt;  /* offset 120: incremented when next_comm starts with "ksoftirqd" */
+} __attribute__((aligned(64)));
+
+/*
+ * Map 3 (irq_dur_ring_map): BPF_MAP_TYPE_ARRAY (max_entries = 16, BPF_F_MMAPABLE).
+ * SPEC v5 (B-1): Non-invasive per-CPU 64-slot ring buffer of individual SoftIRQ durations (us)
+ * reserved for Gate 4 empirical MRL; completely separated from irq_stats_map hot cache line.
+ * sizeof == 320 bytes (5 cache lines, 64-byte aligned).
+ */
+struct irq_dur_ring {
+    exp_u64 write_idx;
+    exp_u64 _pad[7];
+    exp_u32 dur_us[IRQ_DUR_RING_SIZE];
 } __attribute__((aligned(64)));
 
 /*

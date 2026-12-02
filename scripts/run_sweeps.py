@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""
+Gate 3 Automated Experimental Sweep Orchestrator (SPEC v5: Exp 0..4).
+
+Presets:
+  --preset quick     (~2 min)  : duration=2s, reps=1, Exp 0 + Exp 1/2 core subset
+  --preset standard  (~25 min) : duration=5s, reps=3, full Exp 0..4 (deduplicated Exp 2/3)
+  --preset full      (~45 min) : duration=5s, reps=5, publication dataset (median + IQR)
+
+Partial re-runs (overwrites only matching tags without wiping other runs):
+  --only-exp <0|1|2|3|4>
+  --only-lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c>
+
+Usage (inside Ubuntu VM as root):
+  cd /home/clyde/irqlock
+  sudo python3 scripts/run_sweeps.py --preset quick --cpark_us 18
+  sudo python3 scripts/run_sweeps.py --preset standard --cpark_us 18
+"""
+
+import argparse
+import atexit
+import csv
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+ALL_7_LOCKS = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c"]
+CORE_5_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
+QUICK_4_LOCKS = ["ttas", "flexguard", "irqware_d", "irqware_c"]
+
+
+def parse_pair(spec: str, flag: str) -> Tuple[int, int]:
+    parts = spec.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"{flag} expects K:GAP_US (e.g. 150:600), got '{spec}'")
+    k, gap = int(parts[0]), int(parts[1])
+    if k <= 0 or gap < 0:
+        raise ValueError(f"{flag} requires K>0 and GAP_US>=0, got '{spec}'")
+    return k, gap
+
+
+def preflight_rt_and_fair_server() -> None:
+    """Ensure legacy RT throttling and Linux 6.12+/7.0 fair_server are disabled on CPU 0..3."""
+    rt_path = Path("/proc/sys/kernel/sched_rt_runtime_us")
+    if rt_path.exists():
+        cur = rt_path.read_text().strip()
+        if cur != "-1":
+            print(f"[preflight] sched_rt_runtime_us={cur} -> setting to -1")
+            subprocess.run(["sysctl", "-w", "kernel.sched_rt_runtime_us=-1"], check=True)
+
+    disabled = []
+    for cpu in (0, 1, 2, 3):
+        fs_rt = Path(f"/sys/kernel/debug/sched/fair_server/cpu{cpu}/runtime")
+        if fs_rt.exists():
+            try:
+                val = fs_rt.read_text().strip()
+                if val != "0":
+                    fs_rt.write_text("0\n")
+                    disabled.append(f"cpu{cpu}")
+            except OSError as exc:
+                print(f"[warn] Could not disable fair_server on cpu{cpu}: {exc}", file=sys.stderr)
+    if disabled:
+        print(f"[preflight] Disabled Linux 6.12+ fair_server on {', '.join(disabled)} (cpu4..5 kept safe)")
+
+
+def remove_tag_from_csv(csv_path: Path, tag: str) -> None:
+    """Remove any existing rows with matching 'tag' column so partial re-runs stay idempotent."""
+    if not csv_path.exists():
+        return
+    with csv_path.open("r", newline="") as f:
+        rows = list(csv.reader(f))
+    if not rows:
+        return
+    header = rows[0]
+    if "tag" not in header:
+        return
+    tag_idx = header.index("tag")
+    kept = [header] + [r for r in rows[1:] if len(r) > tag_idx and r[tag_idx] != tag]
+    if len(kept) != len(rows):
+        tmp = csv_path.with_suffix(csv_path.suffix + ".tmp")
+        with tmp.open("w", newline="") as f:
+            csv.writer(f).writerows(kept)
+        tmp.replace(csv_path)
+
+
+class VethTrafficManager:
+    """Manages netns/veth setup, udp_sink, and udp_burst_sender with guaranteed cleanup."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.veth_up = False
+        self.sink_proc: Optional[subprocess.Popen] = None
+        self.sender_proc: Optional[subprocess.Popen] = None
+
+    def ensure_up(self) -> None:
+        if self.veth_up:
+            return
+        subprocess.run(["bash", str(self.root / "net/setup_veth.sh")], check=True)
+        self.veth_up = True
+        self.sink_proc = subprocess.Popen(
+            [str(self.root / "net/udp_sink"), "--ip", "10.10.0.2", "--port", "9000", "--cpu", "5", "--quiet"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.2)
+
+    def stop_sender(self) -> None:
+        if self.sender_proc is not None:
+            try:
+                self.sender_proc.terminate()
+                self.sender_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.sender_proc.kill()
+                self.sender_proc.wait()
+            except OSError:
+                pass
+            self.sender_proc = None
+
+    def start_sender(self, burst_pkts: int, gap_us: int, step_sec: int = 0, warmup_ms: int = 0) -> None:
+        self.ensure_up()
+        self.stop_sender()
+        cmd = [
+            "ip", "netns", "exec", "ns_tx",
+            str(self.root / "net/udp_burst_sender"),
+            "--dst", "10.10.0.2",
+            "--port", "9000",
+            "--burst_pkts", str(burst_pkts),
+            "--gap_us", str(gap_us),
+            "--cpu", "5",
+            "--quiet",
+        ]
+        if step_sec > 0:
+            cmd.extend(["--step_sec", str(step_sec), "--warmup_ms", str(warmup_ms)])
+        self.sender_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.25 if step_sec == 0 else 0.05)
+
+    def teardown(self) -> None:
+        self.stop_sender()
+        if self.sink_proc is not None:
+            try:
+                self.sink_proc.terminate()
+                self.sink_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.sink_proc.kill()
+                self.sink_proc.wait()
+            except OSError:
+                pass
+            self.sink_proc = None
+        if self.veth_up:
+            subprocess.run(
+                ["bash", str(self.root / "net/teardown_veth.sh")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            self.veth_up = False
+
+
+def run_exp0(bench_bin: Path, out_dir: Path, cpark_override: Optional[int]) -> Dict[str, float]:
+    """Exp 0: Measure C_park via --calibrate-cpark and Data/Control overhead via --bench-overhead."""
+    print("\n==================== EXP 0: Calibration & Overhead Ablation ====================")
+    cpark_info: Dict[str, float] = {}
+
+    proc = subprocess.run([str(bench_bin), "--calibrate-cpark"], capture_output=True, text=True, check=True)
+    print(proc.stdout.strip())
+    m = re.search(
+        r"cpark_us \(one-way = rtt/2\): median=([0-9.]+) mean=([0-9.]+) p99=([0-9.]+)",
+        proc.stdout,
+    )
+    if m:
+        cpark_info["cpark_median_us"] = float(m.group(1))
+        cpark_info["cpark_mean_us"] = float(m.group(2))
+        cpark_info["cpark_p99_us"] = float(m.group(3))
+
+    chosen_cpark = cpark_override if cpark_override is not None else max(
+        1, int(round(cpark_info.get("cpark_median_us", 18.0)))
+    )
+    cpark_info["cpark_used_us"] = float(chosen_cpark)
+
+    ovh_proc = subprocess.run(
+        [str(bench_bin), "--bench-overhead", "--cpark_us", str(chosen_cpark), "--out_dir", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    print(ovh_proc.stdout.strip())
+    return cpark_info
+
+
+def run_single_bench(
+    bench_bin: Path,
+    out_dir: Path,
+    tag: str,
+    lock: str,
+    mode: str,
+    cs_us: int,
+    non_cs_us: int,
+    warmup_ms: int,
+    duration_sec: int,
+    cpark_us: int,
+    burst_param: int = 0,
+    fifo_period_us: int = 1000,
+    fifo_burst_us: int = 200,
+) -> None:
+    remove_tag_from_csv(out_dir / "summary.csv", tag)
+    remove_tag_from_csv(out_dir / "per_core.csv", tag)
+
+    cmd = [
+        str(bench_bin),
+        "--lock", lock,
+        "--cs_us", str(cs_us),
+        "--non_cs_us", str(non_cs_us),
+        "--warmup_ms", str(warmup_ms),
+        "--duration", str(duration_sec),
+        "--cpark_us", str(cpark_us),
+        "--mode", mode,
+        "--out_dir", str(out_dir),
+        "--tag", tag,
+    ]
+    if mode == "fifo99":
+        cmd.extend(["--fifo_period_us", str(fifo_period_us), "--fifo_burst_us", str(fifo_burst_us)])
+    elif mode == "veth":
+        cmd.extend(["--burst_param", str(burst_param)])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    for line in proc.stdout.splitlines():
+        if line.startswith(("[bench]", "  throughput:", "  wait_ns:", "  ebpf_cpu0:")):
+            print(line)
+
+
+def build_sweep_plan(
+    preset: str,
+    only_exp: Optional[int],
+    only_lock: Optional[str],
+    profiles: Dict[str, Tuple[int, int]],
+    exp1_profiles: Dict[str, Tuple[int, int]],
+) -> List[Dict]:
+    """Construct deduplicated list of benchmark jobs across Exp 1..4."""
+    if preset == "quick":
+        dur, warmup_ms, reps, exp4_dur = 2, 300, 1, 8
+        exp1_conds = ["paced", "heavy"]
+        exp2_conds = ["none", "heavy"]
+        exp2_locks = QUICK_4_LOCKS
+        include_exp3 = False
+        include_exp4 = False
+    elif preset == "standard":
+        dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
+        exp1_conds = ["paced", "med", "heavy"]
+        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_locks = ALL_7_LOCKS
+        include_exp3 = True
+        include_exp4 = True
+    else:  # full
+        dur, warmup_ms, reps, exp4_dur = 5, 500, 5, 12
+        exp1_conds = ["paced", "med", "heavy"]
+        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_locks = ALL_7_LOCKS
+        include_exp3 = True
+        include_exp4 = True
+
+    jobs: List[Dict] = []
+
+    # Exp 1: MGF Proof (Equal Avg PPS: Paced vs Med vs Heavy Burst)
+    if only_exp in (None, 1):
+        for cond in exp1_conds:
+            k, gap = exp1_profiles[cond]
+            for lock in ("ttas", "irqware_c"):
+                for rep in range(1, reps + 1):
+                    jobs.append({
+                        "exp": 1, "cond": cond, "lock": lock, "mode": "veth",
+                        "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                        "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
+                        "tag": f"exp1_{cond}_cs20_{lock}_r{rep}",
+                    })
+
+    # Exp 2: Main Head-to-Head (All 7 Locks @ cs_us=20 across 0%, Short, Boundary, Heavy + Mode A)
+    if only_exp in (None, 2):
+        for cond in exp2_conds:
+            for lock in exp2_locks:
+                for rep in range(1, reps + 1):
+                    if cond == "none":
+                        mode, k, gap = "none", 0, 0
+                    elif cond == "fifo99":
+                        mode, k, gap = "fifo99", 200, 0
+                    else:
+                        mode = "veth"
+                        k, gap = profiles[cond]
+                    jobs.append({
+                        "exp": 2, "cond": cond, "lock": lock, "mode": mode,
+                        "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                        "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
+                        "tag": f"exp2_{cond}_cs20_{lock}_r{rep}",
+                    })
+
+    # Exp 3: 2D Break-even Heatmap (cs_us in {5, 80}; cs_us=20 deduplicated from Exp 2!)
+    if include_exp3 and only_exp in (None, 3):
+        for cs_us in (5, 80):
+            for cond in ("none", "short", "boundary", "heavy"):
+                mode = "none" if cond == "none" else "veth"
+                k, gap = (0, 0) if cond == "none" else profiles[cond]
+                for lock in CORE_5_LOCKS:
+                    for rep in range(1, reps + 1):
+                        jobs.append({
+                            "exp": 3, "cond": cond, "lock": lock, "mode": mode,
+                            "cs_us": cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": dur,
+                            "burst_pkts": k, "gap_us": gap, "step_sec": 0, "rep": rep,
+                            "tag": f"exp3_{cond}_cs{cs_us}_{lock}_r{rep}",
+                        })
+
+    # Exp 4: Dynamic Step Online Adaptation (12s, 3s ON/OFF toggle)
+    if include_exp4 and only_exp in (None, 4):
+        k_heavy, gap_heavy = profiles["heavy"]
+        exp4_reps = 1 if preset == "standard" else min(reps, 3)
+        for lock in CORE_5_LOCKS:
+            for rep in range(1, exp4_reps + 1):
+                jobs.append({
+                    "exp": 4, "cond": "step_heavy", "lock": lock, "mode": "veth",
+                    "cs_us": 20, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp4_dur,
+                    "burst_pkts": k_heavy, "gap_us": gap_heavy, "step_sec": 3, "rep": rep,
+                    "tag": f"exp4_step_cs20_{lock}_r{rep}",
+                })
+
+    if only_lock is not None:
+        jobs = [j for j in jobs if j["lock"] == only_lock]
+    return jobs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Gate 3 Experimental Sweep Orchestrator (SPEC v5 Exp 0..4)")
+    parser.add_argument("--preset", choices=["quick", "standard", "full"], default="quick")
+    parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4], default=None)
+    parser.add_argument("--only-lock", choices=ALL_7_LOCKS, default=None)
+    parser.add_argument("--cpark_us", type=int, default=None, help="Override calibrated C_park in us (default: auto from Exp 0)")
+    parser.add_argument("--out_dir", type=str, default="results/gate3")
+    parser.add_argument("--short", type=str, default="25:300", help="Short burst K:GAP_US (D < C_park)")
+    parser.add_argument("--boundary", type=str, default="150:600", help="Boundary burst K:GAP_US (D ~ C_park)")
+    parser.add_argument("--heavy", type=str, default="300:1200", help="Heavy burst K:GAP_US (D >> C_park)")
+    parser.add_argument("--exp1-paced", type=str, default="15:100", help="Exp 1 Paced K:GAP_US (150k pps)")
+    parser.add_argument("--exp1-med", type=str, default="60:400", help="Exp 1 Med K:GAP_US (150k pps)")
+    parser.add_argument("--exp1-heavy", type=str, default="240:1600", help="Exp 1 Heavy K:GAP_US (150k pps)")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned runs without executing")
+    args = parser.parse_args()
+
+    profiles = {
+        "short": parse_pair(args.short, "--short"),
+        "boundary": parse_pair(args.boundary, "--boundary"),
+        "heavy": parse_pair(args.heavy, "--heavy"),
+    }
+    exp1_profiles = {
+        "paced": parse_pair(args.exp1_paced, "--exp1-paced"),
+        "med": parse_pair(args.exp1_med, "--exp1-med"),
+        "heavy": parse_pair(args.exp1_heavy, "--exp1-heavy"),
+    }
+
+    jobs = build_sweep_plan(args.preset, args.only_exp, args.only_lock, profiles, exp1_profiles)
+    est_sec = sum(j["dur"] + (j["warmup_ms"] / 1000.0) + 0.6 for j in jobs)
+    print(f"[sweep] preset={args.preset} jobs={len(jobs)} est_time={est_sec/60.0:.1f} min out_dir={args.out_dir}")
+    print(f"[sweep] Mode B profiles: short={profiles['short']} boundary={profiles['boundary']} heavy={profiles['heavy']}")
+    print(f"[sweep] Exp 1 MGF profiles: paced={exp1_profiles['paced']} med={exp1_profiles['med']} heavy={exp1_profiles['heavy']}")
+
+    if args.dry_run:
+        for idx, j in enumerate(jobs, 1):
+            print(f"  {idx:3d}. {j['tag']} (exp={j['exp']} mode={j['mode']} cs={j['cs_us']} K={j['burst_pkts']} gap={j['gap_us']} step={j['step_sec']})")
+        return 0
+
+    if os.geteuid() != 0:
+        print("ERROR: Please run as root (sudo python3 scripts/run_sweeps.py ...).", file=sys.stderr)
+        return 1
+
+    bench_bin = ROOT_DIR / "bench"
+    if not bench_bin.exists():
+        print(f"ERROR: Missing {bench_bin}. Build with 'make gate2' first.", file=sys.stderr)
+        return 1
+
+    out_dir = (ROOT_DIR / args.out_dir) if not Path(args.out_dir).is_absolute() else Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chdir(ROOT_DIR)
+
+    preflight_rt_and_fair_server()
+
+    veth = VethTrafficManager(ROOT_DIR)
+    atexit.register(veth.teardown)
+
+    def _sig_handler(signum, _frame):
+        print(f"\n[sweep] Caught signal {signum}; cleaning up veth/UDP processes...", file=sys.stderr)
+        veth.teardown()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    meta_path = out_dir / "sweep_config.json"
+    meta: Dict = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+
+    if args.only_exp in (None, 0):
+        cpark_info = run_exp0(bench_bin, out_dir, args.cpark_us)
+        meta.update(cpark_info)
+        cpark_us = int(round(cpark_info["cpark_used_us"]))
+    else:
+        cpark_us = args.cpark_us if args.cpark_us is not None else int(round(meta.get("cpark_used_us", 18)))
+
+    meta.update({
+        "preset": args.preset,
+        "cpark_used_us": cpark_us,
+        "profiles": {k: list(v) for k, v in profiles.items()},
+        "exp1_profiles": {k: list(v) for k, v in exp1_profiles.items()},
+        "updated_epoch": time.time(),
+    })
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+    if args.only_exp == 0:
+        print(f"\n[sweep] Exp 0 complete (cpark_us={cpark_us}).")
+        return 0
+
+    t_start = time.time()
+    active_sender_cfg: Optional[Tuple[int, int, int]] = None
+
+    for idx, j in enumerate(jobs, 1):
+        print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us) ---")
+        if j["mode"] == "veth":
+            if j["step_sec"] > 0:
+                # Exp 4: restart sender fresh per run so ON/OFF step timer aligns with bench measure phase.
+                # Add ~220ms to sender warmup_ms to cover CPU 4 calibration (~200ms) before bench warmup starts.
+                veth.start_sender(j["burst_pkts"], j["gap_us"], step_sec=j["step_sec"], warmup_ms=j["warmup_ms"] + 220)
+                active_sender_cfg = None
+            else:
+                desired = (j["burst_pkts"], j["gap_us"], 0)
+                if active_sender_cfg != desired:
+                    veth.start_sender(j["burst_pkts"], j["gap_us"])
+                    active_sender_cfg = desired
+        else:
+            if active_sender_cfg is not None or veth.sender_proc is not None:
+                veth.stop_sender()
+                active_sender_cfg = None
+
+        run_single_bench(
+            bench_bin=bench_bin,
+            out_dir=out_dir,
+            tag=j["tag"],
+            lock=j["lock"],
+            mode=j["mode"],
+            cs_us=j["cs_us"],
+            non_cs_us=j["non_cs_us"],
+            warmup_ms=j["warmup_ms"],
+            duration_sec=j["dur"],
+            cpark_us=cpark_us,
+            burst_param=j["burst_pkts"],
+        )
+
+        if j["step_sec"] > 0:
+            veth.stop_sender()
+
+    veth.teardown()
+    elapsed_min = (time.time() - t_start) / 60.0
+    print(f"\n[sweep] COMPLETED {len(jobs)} runs in {elapsed_min:.2f} min -> {out_dir}")
+    print(f"[sweep] Next: python3 scripts/plot_results.py --in_dir {args.out_dir} --fig_dir figures")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

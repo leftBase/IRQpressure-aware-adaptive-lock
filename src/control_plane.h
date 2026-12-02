@@ -163,7 +163,7 @@ inline uint64_t compute_exact_continuous_tau_ns(uint64_t* scratch, size_t M, uin
     return best_tau;
 }
 
-// Data Plane Variant A (SPEC v4 §6): ~10-20 ns, NO now_ns() call.
+// Data Plane Variant A (SPEC v5 A-2/A-3): ~10-20 ns, NO now_ns() call, reads Hot Cache Line 0 only.
 inline uint64_t get_discrete_spin_budget(int32_t owner_cpu,
                                          const PolicyDoubleBuffer& policy,
                                          const volatile struct irq_cpu_stats* irq_map) {
@@ -171,13 +171,16 @@ inline uint64_t get_discrete_spin_budget(int32_t owner_cpu,
     if (owner_cpu < 0 || owner_cpu >= kNumMonitoredCpus) {
         return tbl.budget_normal_disc[0];
     }
-    if (irq_map != nullptr && irq_map[owner_cpu].in_irq_mask != 0) {
+    if (irq_map != nullptr &&
+        __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE) != 0) {
         return tbl.budget_in_irq_disc[owner_cpu];
     }
     return tbl.budget_normal_disc[owner_cpu];
 }
 
-// Data Plane Variant B (SPEC v4 §6): ~25-45 ns when in_irq_mask != 0 (vDSO now_ns() ONLY in IRQ).
+// Data Plane Variant B (SPEC v5 A-2/A-3): ~25-45 ns when in_irq_mask != 0.
+// Reads Hot Cache Line 0 only, uses __ATOMIC_ACQUIRE mask double-check against softirq_exit race,
+// and guards against VM host stall spikes (elapsed > 5 ms -> 0).
 inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
                                            const PolicyDoubleBuffer& policy,
                                            const volatile struct irq_cpu_stats* irq_map) {
@@ -187,13 +190,22 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
     }
     uint64_t budget = tbl.tau_base_cont[owner_cpu];
     if (irq_map != nullptr) {
-        const uint32_t mask = irq_map[owner_cpu].in_irq_mask;
-        if (mask != 0) {
-            const uint64_t start = (mask & IRQ_MASK_SOFTIRQ)
+        const uint32_t mask1 = __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE);
+        if (mask1 != 0) {
+            const uint64_t start = (mask1 & IRQ_MASK_SOFTIRQ)
                                        ? irq_map[owner_cpu].softirq_start_ns
                                        : irq_map[owner_cpu].hardirq_start_ns;
+            const uint32_t mask2 = __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE);
+            if ((mask2 & mask1) == 0) {
+                // IRQ already exited while we loaded start_ns -> treat as normal spin.
+                return budget;
+            }
             const uint64_t now = exp_util::now_mono_ns();
-            const uint64_t elapsed = (start > 0 && now > start) ? (now - start) : 0;
+            uint64_t elapsed = (start > 0 && now > start) ? (now - start) : 0;
+            constexpr uint64_t kMaxSaneElapsedNs = 5000000ULL;  // 5 ms VM host stall guard (SPEC v5 A-2)
+            if (elapsed > kMaxSaneElapsedNs) {
+                elapsed = 0;
+            }
             const uint64_t exp_irq = tbl.expected_irq_ns[owner_cpu];
             const uint64_t rem_irq = (exp_irq > elapsed) ? (exp_irq - elapsed) : (exp_irq / 2);
             if (rem_irq >= tbl.cpark_ns) {
@@ -255,7 +267,6 @@ public:
             }
             ewma_rms_D_us_[c] = 0.0;
             ewma_mean_D_us_[c] = 0.0;
-            quiet_windows_[c] = 0;
         }
     }
 
@@ -332,16 +343,13 @@ public:
             } else if (mode_ == PolicyMode::kContinuous) {
                 const uint64_t tau_cont = compute_exact_continuous_tau_ns(scratch_, M, cpark_ns_);
 
-                // EWMA smoothing across 10 ms windows (alpha = 0.5), resetting swiftly after
-                // 2 consecutive quiet windows (irq_pressure < 0.005).
-                if (irq_pressure < 0.005) {
-                    ++quiet_windows_[c];
-                    if (quiet_windows_[c] >= 2) {
-                        ewma_rms_D_us_[c] = 0.0;
-                        ewma_mean_D_us_[c] = 0.0;
-                    }
-                } else {
-                    quiet_windows_[c] = 0;
+                // SPEC v5 (A-1): Clean EWMA decay rule across 10 ms windows (alpha = 0.5).
+                //   - d_soft_cnt > 0 (or hardirq fallback): ewma = 0.5 * sample + 0.5 * ewma
+                //   - d_soft_cnt == 0 & d_hard_cnt == 0:    ewma *= 0.5 (clamp < 0.5 us to 0.0)
+                // Prevents permanent stale lock-in on Heavy->0% transitions (Exp 4) while
+                // avoiding instant zero-drop on isolated empty windows between bursts.
+                constexpr double kAlpha = 0.5;
+                if (d_soft_cnt > 0 || d_hard_cnt > 0) {
                     double sample_rms = rms_D_us;
                     double sample_mean = mean_D_us;
                     if (d_soft_cnt == 0 && d_hard_cnt > 0) {
@@ -353,10 +361,18 @@ public:
                         ewma_rms_D_us_[c] = sample_rms;
                         ewma_mean_D_us_[c] = sample_mean;
                     } else {
-                        constexpr double kAlpha = 0.5;
                         ewma_rms_D_us_[c] = kAlpha * sample_rms + (1.0 - kAlpha) * ewma_rms_D_us_[c];
                         ewma_mean_D_us_[c] =
                             kAlpha * sample_mean + (1.0 - kAlpha) * ewma_mean_D_us_[c];
+                    }
+                } else {
+                    ewma_rms_D_us_[c] *= kAlpha;
+                    ewma_mean_D_us_[c] *= kAlpha;
+                    if (ewma_rms_D_us_[c] < 0.5) {
+                        ewma_rms_D_us_[c] = 0.0;
+                    }
+                    if (ewma_mean_D_us_[c] < 0.5) {
+                        ewma_mean_D_us_[c] = 0.0;
                     }
                 }
                 const double exp_us =
@@ -418,6 +434,7 @@ public:
     static inline irq_cpu_stats read_stats_snapshot(const volatile irq_cpu_stats& src) {
         irq_cpu_stats dst{};
         dst.in_irq_mask = src.in_irq_mask;
+        dst.cur_softirq_vec = src.cur_softirq_vec;
         dst.hardirq_start_ns = src.hardirq_start_ns;
         dst.hardirq_total_ns = src.hardirq_total_ns;
         dst.hardirq_cnt = src.hardirq_cnt;
@@ -442,7 +459,6 @@ private:
     irq_cpu_stats prev_stats_[kNumMonitoredCpus]{};
     double ewma_rms_D_us_[kNumMonitoredCpus]{};
     double ewma_mean_D_us_[kNumMonitoredCpus]{};
-    int quiet_windows_[kNumMonitoredCpus]{};
     uint64_t scratch_[exp_util::SampleRing::kCapacity]{};
     std::vector<CtrlTraceRow> trace_;
 };

@@ -10,7 +10,8 @@ Linux (Ubuntu 24.04 VM, 6 vCPUs: CPU 0..5) 환경에서 IRQ/SoftIRQ 선점이 �
   - [docs/spec.md](docs/spec.md) / [docs/gemini-spec-v1.ko.md](docs/gemini-spec-v1.ko.md): 이전 v1/v2 스펙 (참고용)
 - **단계별 가이드 (Gate별 폴더 정리)**
   - **Gate 1 (완료 ✅)**: [docs/gate1/00-setup-roadmap.md](docs/gate1/00-setup-roadmap.md) (`00`~`05`: VM 세팅, RT Throttling 해제, WSL2 빌드·주입, Gate 1 검증 통과)
-  - **Gate 2 (구현 완료 — 검증 대기)**: [docs/gate2/00-gate2-roadmap.md](docs/gate2/00-gate2-roadmap.md) (`00`~`04`: eBPF + `veth` SoftIRQ + Control Plane + 7종 락 빌드·주입·검증)
+  - **Gate 2 (완료 ✅)**: [docs/gate2/00-gate2-roadmap.md](docs/gate2/00-gate2-roadmap.md) (`00`~`05`: eBPF + `veth` SoftIRQ + Control Plane + 7종 락 검증 통과, Extra 연구노트)
+  - **Gate 3 (구현 완료 — 실행 대기)**: [docs/gate3/00-gate3-roadmap-and-guide.md](docs/gate3/00-gate3-roadmap-and-guide.md) (SPEC v5 A군·B-1 반영 + `run_sweeps.py` Exp 0~4 + `plot_results.py` 6종 논문 그래프)
 
 ## 디렉터리 구조 (현재: Gate 2 구현 완료)
 
