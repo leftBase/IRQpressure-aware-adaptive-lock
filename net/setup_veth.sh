@@ -3,6 +3,7 @@ set -euo pipefail
 
 # SPEC v4 §4 (Mode B): Create netns ns_tx, veth_tx (10.10.0.1/24) <-> veth_rx (10.10.0.2/24),
 # pin veth_rx RPS strictly to CPU 0 (rps_cpus = 1), disable GRO/LRO/GSO/TSO for predictable SoftIRQ work.
+# 넷네임스페이스, veth pair, RPS pinning, GRO/LRO/GSO/TSO 비활성화, ARP 고정 등 설정. IRQ 부하 폭격용 설정
 
 if [[ "${EUID}" -ne 0 ]]; then
     echo "FATAL: setup_veth.sh must be run as root (sudo bash net/setup_veth.sh)" >&2

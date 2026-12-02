@@ -10,6 +10,24 @@
 #include <cstdint>
 #include <vector>
 
+// 10ms 마다 타우스타를 갱신하는 control plane
+// lock free의 더블버퍼 링메모리 구조. malloc 힙할당 없도록 미리 벡터를 reserve로 잡아둠. SPEC v4 §6, §8 참조
+// single writer, multiple reader (SWMR) 
+
+// ======락 정책 연산기 A/B======
+
+// A 락. 8개 슬롯 격자 이산 CDF에, 버스트 tf 이진 스위치
+// spin하며 타우스타값을 쓰는 전략 vs. budget=0 하고 park하는 전략
+
+// B 락. 연속 CDF(O(M log M))에, EWMA 스무딩, 경과시간 잔여 차감
+
+// 타우스타, 버짓을 리턴하는 함수
+    // get_discrete/continuous_spin_budget() : irq_cpu_stats.in_irq_mask != 0 인 경우, 현재 IRQ 경과시간을 계산하여 잔여시간을 차감한 버짓값을 리턴
+
+// ====class ControlPlane===
+    // tick() : 10ms마다 호출, irq_cpu_stats를 읽어와서, 샘플링된 소프트IRQ 지연시간을 기반으로 타우스타를 계산하여 더블버퍼에 갱신
+    // trace_ 벡터에 로그를 남김. (csv 4열 구조체 CtrlTraceRow)
+
 namespace exp_ctrl {
 
 static constexpr int kNumMonitoredCpus = 4;  // CPU 0..3 (L0..L3)
@@ -21,19 +39,20 @@ static constexpr uint64_t kDiscreteGridNs[kDiscreteGridLen] = {
 
 // Lock-free SWMR Double Buffer payload (SPEC v4 §6).
 struct alignas(64) PolicyTable {
-    // Variant A: ours_discrete
+    // Variant A: irqware_d
     uint64_t budget_normal_disc[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
     uint64_t budget_in_irq_disc[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
-    // Variant B: ours_continuous
+    // Variant B: irqware_c
     uint64_t tau_base_cont[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
     uint64_t expected_irq_ns[kNumMonitoredCpus] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint64_t cpark_ns = 18000ULL;
 };
 
 class PolicyDoubleBuffer {
 public:
     PolicyDoubleBuffer() = default;
 
-    void init_defaults(uint64_t default_tau_ns) {
+    void init_defaults(uint64_t default_tau_ns, uint64_t cpark_ns = 18000ULL) {
         for (int b = 0; b < 2; ++b) {
             for (int c = 0; c < kNumMonitoredCpus; ++c) {
                 tables_[b].budget_normal_disc[c] = default_tau_ns;
@@ -41,6 +60,7 @@ public:
                 tables_[b].tau_base_cont[c] = default_tau_ns;
                 tables_[b].expected_irq_ns[c] = 0ULL;
             }
+            tables_[b].cpark_ns = cpark_ns;
         }
         active_idx_.store(0, std::memory_order_release);
     }
@@ -113,8 +133,9 @@ inline uint64_t compute_exact_continuous_tau_ns(uint64_t* scratch, size_t M, uin
     }
 
     uint64_t best_tau = 0ULL;
+    size_t best_rem = M - idx;
     __uint128_t best_loss =
-        static_cast<__uint128_t>(cpark_ns) * static_cast<__uint128_t>(M - idx);
+        static_cast<__uint128_t>(cpark_ns) * static_cast<__uint128_t>(best_rem);
 
     __uint128_t prefix_sum = 0;
     while (idx < M) {
@@ -123,13 +144,21 @@ inline uint64_t compute_exact_continuous_tau_ns(uint64_t* scratch, size_t M, uin
             prefix_sum += tau;
             ++idx;
         }
+        const size_t rem = M - idx;
         const __uint128_t loss =
             prefix_sum +
-            static_cast<__uint128_t>(tau + cpark_ns) * static_cast<__uint128_t>(M - idx);
+            static_cast<__uint128_t>(tau + cpark_ns) * static_cast<__uint128_t>(rem);
         if (loss < best_loss) {
             best_loss = loss;
             best_tau = tau;
+            best_rem = rem;
         }
+    }
+    // Flat-plateau extension: if all observed holds are <= best_tau < cpark_ns (zero tail),
+    // any tau in [best_tau, cpark_ns] achieves identical empirical single-CS loss; extending
+    // to cpark_ns prevents spurious parks under multi-thread queueing when cs_us < cpark_us.
+    if (best_rem == 0 && best_tau < cpark_ns) {
+        best_tau = cpark_ns;
     }
     return best_tau;
 }
@@ -167,7 +196,14 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
             const uint64_t elapsed = (start > 0 && now > start) ? (now - start) : 0;
             const uint64_t exp_irq = tbl.expected_irq_ns[owner_cpu];
             const uint64_t rem_irq = (exp_irq > elapsed) ? (exp_irq - elapsed) : (exp_irq / 2);
-            budget = (budget > rem_irq) ? (budget - rem_irq) : 0;
+            if (rem_irq >= tbl.cpark_ns) {
+                // Remaining IRQ alone exceeds park/wake break-even cost -> park immediately.
+                budget = 0;
+            } else if (rem_irq > budget) {
+                // Remaining IRQ is shorter than C_park -> keep spinning through it rather than
+                // paying a wasteful C_park sleep right before the IRQ finishes.
+                budget = rem_irq;
+            }
         }
     }
     return budget;
@@ -241,6 +277,7 @@ public:
 
         uint32_t next_idx = 0;
         PolicyTable& next_tbl = policy_.inactive_slot(next_idx);
+        next_tbl.cpark_ns = cpark_ns_;
 
         double c0_irq_pressure = 0.0;
         double c0_mean_D_us = 0.0;

@@ -9,7 +9,8 @@
 > # 반드시 -1 이어야 합니다! (950000이면: sudo sysctl -w kernel.sched_rt_runtime_us=-1)
 > # 선택(노이즈 차단): sudo systemctl stop gdm3
 > ```
-
+root@clyde-VMware-Virtual-Platform:/home/clyde/irqlock# sudo systemctl stop gdm3
+Warning: The unit file, source configuration file or drop-ins of gdm3.service changed on disk. Run 'systemctl daemon-reload' to reload units.
 ---
 
 ## Step A. Data Plane / Control Plane 오버헤드 실측 (`--bench-overhead`)
@@ -19,6 +20,10 @@
 ```bash
 sudo ./bench --bench-overhead --cpark_us 18 --out_dir results/trial_g2
 ```
+[bench-overhead] data_iters=10000000 ctrl_iters=10000 M=128 cpark_us=18
+  dataplane_ns: ours_discrete(no_irq)=0.44  ours_discrete(in_irq)=0.52
+  dataplane_ns: ours_continuous(no_irq)=0.46  ours_continuous(in_irq)=17.89
+  ctrlplane_us: discrete_8grid=0.353  continuous_O_MlogM=0.369
 
 ### 출력 읽는 법
 ```text
@@ -60,6 +65,20 @@ sudo kill $SENDER_PID $SINK_PID 2>/dev/null || true
 wait 2>/dev/null || true
 sudo bash net/teardown_veth.sh
 ```
+[setup_veth] OK: ns_tx(veth_tx 10.10.0.1) <-> root(veth_rx 10.10.0.2), rps_cpus=00000000,00000000,00000000,00000001
+[1] 4411
+[2] 4412
+[calibration] CPU 0 iters_per_us=381.310 (cs_us=10 -> 3813 iters, non_cs_us=20 -> 7626 iters)
+[bench] tag=smoke_veth lock=ttas mode=veth cs_us=10 burst=120 cpark_us=18 warmup_ms=500 elapsed=3.000s
+  integrity:  PASS (shared_counter=443861 == total_ops; measure_ops=378174)
+  throughput: lock_ops/s=126042.9  bg_ops/s=195657.6  avg_bg_cpu=5.07%  avg_lock_cpu=96.19%
+  wait_ns:    p50=2044  p99=86829
+  cpu0_hold:  wall_p50=6.05us wall_p99=64.68us | cpu_p50=6.04us cpu_p99=64.44us | stolen_mean=0.18us
+  cpu0_csw:   L0 vol=0 invol=11
+  ebpf_cpu0:  softirq=15.79% (cnt=48789 mean_D=9.71us E_D2=124.6us^2) sched_sw=25 ksoftirqd=3 fg_preempt_events=0 ctrl_mean=0.00us
+[udp_sink] done: drained=950944 pkts (10.10.0.2:9000 cpu=5)
+[udp_burst_sender] done: bursts=7925 pkts=951000 (K=120 gap_us=500 step_sec=0)
+[teardown_veth] OK: ns_tx and veth_rx cleaned up.
 
 ### 출력에서 꼭 확인할 3가지 핵심 숫자 (`ebpf_cpu0:` 줄!)
 ```text

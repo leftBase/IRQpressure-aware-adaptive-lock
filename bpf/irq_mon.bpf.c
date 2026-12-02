@@ -12,6 +12,11 @@
  *   /sys/kernel/tracing/events/{irq,sched}/.../format (docs/gate1/05-troubleshooting-and-gate2-prep.md)
  */
 
+ // 리눅스 커널의 tracepoint 이벤트 구조체 정의 - 실측 오프셋 기반
+ //    - tp_irq_handler_entry
+ //    - tp_irq_handler_exit
+ //    - tp_softirq
+ //    - tp_sched_switch : ksoftirqd 스위치 카운트 및 FlexGuard 상태 추적 
 struct tp_irq_handler_entry {
     unsigned short common_type;          /* offset 0, size 2 */
     unsigned char common_flags;          /* offset 2, size 1 */
@@ -69,7 +74,7 @@ struct {
     __type(key, exp_u32);
     __type(value, struct irq_cpu_stats);
     __uint(map_flags, BPF_F_MMAPABLE);
-} irq_stats_map SEC(".maps");
+} irq_stats_map SEC(".maps"); // 전역변수 irq_stats_map을 실행파일의 .maps 섹션에 배치해 커널이 eBPF 프로그램에서 사용할 수 있도록 합니다. BPF_MAP_TYPE_ARRAY 타입, 최대 엔트리 수 IRQ_STATS_MAX_CPUS, 키 타입 exp_u32, 값 타입 struct irq_cpu_stats, mmap 가능 플래그 설정
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);

@@ -29,13 +29,26 @@
 #include <vector>
 
 // SPEC v4 Orchestrator (Gate 1 + Gate 2):
-//   - 7 locks: ttas, backoff, mutex, adaptive, flexguard, ours_discrete, ours_continuous
+//   - 7 locks: ttas, backoff, mutex, adaptive, flexguard, irqware_d, irqware_c
 //   - 3 modes: none, fifo99 (Mode A), veth (Mode B inline NET_RX_SOFTIRQ)
 //   - 2-phase execution: --warmup_ms (default 500) + --duration (default 5)
 //   - eBPF BPF_MAP_TYPE_ARRAY + mmap (irq_stats_map, fg_state_map)
 //   - 10 ms Control Plane on CPU 4 (Discrete 8-grid vs Exact Continuous CDF + SWMR double buffer)
 //   - Micro-calibrations: --calibrate-cpark, --bench-overhead
 //   - 4 CSV writers: summary.csv, per_core.csv, <tag>_samples.csv, <tag>_ctrl_trace.csv
+
+// eBPF mmap 구조체 정렬 검증
+// irq_cpu_stats, fg_state 구조체가 64바이트 정렬(128바이트)인지 확인
+// irq 발사하는 상황의 
+// Config, EventSample, LockWorkerResult, BgWorkerResult, InterfererResult 구조체
+// 벡터화된 샘플링 결과를 CSV로 기록하기 위한 구조체
+// csv : 
+    //Config: CLI 옵션 저장용    
+    //EventSample: 락 1회 기록 → CSV 3 (<tag>_samples.csv) 
+    //LockWorkerResult + BgWorkerResult: 코어별 집계 → CSV 1 (summary.csv), CSV 2 (per_core.csv)   
+    //InterfererResult: Mode A(fifo99) 버스트 통계 → 터미널 요약 출력용          
+    //CSV 4 (<tag>_ctrl_trace.csv) 는 src/control_plane.h:195-204의 CtrlTraceRow 구조체로 만듬     
+// 벤치 돌리고 join 기다려줌 
 
 static_assert(sizeof(struct irq_cpu_stats) == 128 && (sizeof(struct irq_cpu_stats) % 64) == 0,
               "irq_cpu_stats must be 64-byte aligned (128 bytes)");
@@ -111,7 +124,7 @@ void print_usage(const char* prog) {
     std::fprintf(
         stderr,
         "Usage: sudo %s [options]\n"
-        "  --lock <ttas|backoff|mutex|adaptive|flexguard|ours_discrete|ours_continuous>\n"
+        "  --lock <ttas|backoff|mutex|adaptive|flexguard|irqware_d|irqware_c>\n"
         "                                 Lock algorithm (default: ttas)\n"
         "  --cs_us <int>                  Critical section CPU time in us (default: 20)\n"
         "  --non_cs_us <int>              Non-CS local work CPU time in us (default: 20)\n"
@@ -126,7 +139,7 @@ void print_usage(const char* prog) {
         "  --out_dir <dir>                Output directory for CSV files (default: results)\n"
         "  --tag <run_id>                 Tag identifier for CSV rows/samples (default: gate2_run)\n"
         "  --calibrate-cpark              Run 50,000-round futex ping-pong C_park calibration\n"
-        "  --bench-overhead               Measure ours_discrete vs ours_continuous lookup & CDF cost\n"
+        "  --bench-overhead               Measure irqware_d vs irqware_c lookup & CDF cost\n"
         "  --help                         Show this help message\n",
         prog);
 }
@@ -144,7 +157,7 @@ int parse_int_arg(const char* flag, const char* val) {
 
 bool is_valid_lock(const std::string& name) {
     return name == "ttas" || name == "backoff" || name == "mutex" || name == "adaptive" ||
-           name == "flexguard" || name == "ours_discrete" || name == "ours_continuous";
+           name == "flexguard" || name == "irqware_d" || name == "irqware_c";
 }
 
 Config parse_args(int argc, char** argv) {
@@ -482,9 +495,16 @@ int run_calibrate_cpark() {
 }
 
 // SPEC v4 §3.5 & §10:
-//   Measures exact ns latency of BOTH ours_discrete and ours_continuous Data Plane fast-path
+//   Measures exact ns latency of BOTH irqware_d and irqware_c Data Plane fast-path
 //   lookups over 10M iterations, plus 10K iterations of discrete (8-grid) vs continuous
 //   (O(M log M), M=128) Control Plane CDF solver time (in us).
+
+// --bench-overhead 두가지를 벤치마크함
+// 1.  data Plane이 락 대기 할때마다 호출하는 budget lookup 함수의 오버헤드 측정 - 시간(1000만회 평균, ns 단위)
+    // no_irq: 0.44 ns vs 0.45 ns (둘 다 시계 호출 없음)               
+    // in_irq: 0.52 ns vs 18.32 ns (연속형만 경과시간 계산용 clock_gettime 1회 호출)                  
+// 2. control Plane이 10ms마다 cpu4에서 타우스타를 새로 구하는 CDF 해 구하는 시간 측정 - 시간(1만회 평균, us 단위)
+    // • discrete_8grid = 0.350 µs vs continuous_O_MlogM = 0.377 µs       
 int run_bench_overhead(const Config& cfg) {
     alarm(60);  // VM Freeze Guard
     int ncpus = exp_util::get_online_cpu_count();
@@ -516,7 +536,7 @@ int run_bench_overhead(const Config& cfg) {
 
     uint64_t sink = 0;
 
-    // 1) ours_discrete fast-path (no IRQ)
+    // 1) irqware_d fast-path (no IRQ)
     mock_irq[0].in_irq_mask = 0;
     uint64_t t0 = exp_util::now_mono_ns();
     for (uint64_t i = 0; i < kDataIters; ++i) {
@@ -526,7 +546,7 @@ int run_bench_overhead(const Config& cfg) {
     uint64_t t1 = exp_util::now_mono_ns();
     const double disc_noirq_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
 
-    // 2) ours_discrete fast-path (in IRQ)
+    // 2) irqware_d fast-path (in IRQ)
     mock_irq[0].in_irq_mask = IRQ_MASK_SOFTIRQ;
     mock_irq[0].softirq_start_ns = exp_util::now_mono_ns();
     t0 = exp_util::now_mono_ns();
@@ -537,7 +557,7 @@ int run_bench_overhead(const Config& cfg) {
     t1 = exp_util::now_mono_ns();
     const double disc_inirq_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
 
-    // 3) ours_continuous fast-path (no IRQ — skips now_ns())
+    // 3) irqware_c fast-path (no IRQ — skips now_ns())
     mock_irq[0].in_irq_mask = 0;
     t0 = exp_util::now_mono_ns();
     for (uint64_t i = 0; i < kDataIters; ++i) {
@@ -547,7 +567,7 @@ int run_bench_overhead(const Config& cfg) {
     t1 = exp_util::now_mono_ns();
     const double cont_noirq_ns = static_cast<double>(t1 - t0) / static_cast<double>(kDataIters);
 
-    // 4) ours_continuous fast-path (in IRQ — includes vDSO now_ns() + residual deduction)
+    // 4) irqware_c fast-path (in IRQ — includes vDSO now_ns() + residual deduction)
     mock_irq[0].in_irq_mask = IRQ_MASK_SOFTIRQ;
     mock_irq[0].softirq_start_ns = exp_util::now_mono_ns();
     t0 = exp_util::now_mono_ns();
@@ -598,9 +618,9 @@ int run_bench_overhead(const Config& cfg) {
                 static_cast<unsigned long long>(kDataIters),
                 static_cast<unsigned long long>(kCtrlIters),
                 M, cfg.cpark_us);
-    std::printf("  dataplane_ns: ours_discrete(no_irq)=%.2f  ours_discrete(in_irq)=%.2f\n",
+    std::printf("  dataplane_ns: irqware_d(no_irq)=%.2f  irqware_d(in_irq)=%.2f\n",
                 disc_noirq_ns, disc_inirq_ns);
-    std::printf("  dataplane_ns: ours_continuous(no_irq)=%.2f  ours_continuous(in_irq)=%.2f\n",
+    std::printf("  dataplane_ns: irqware_c(no_irq)=%.2f  irqware_c(in_irq)=%.2f\n",
                 cont_noirq_ns, cont_inirq_ns);
     std::printf("  ctrlplane_us: discrete_8grid=%.3f  continuous_O_MlogM=%.3f\n",
                 ctrl_disc_us, ctrl_cont_us);
@@ -613,7 +633,7 @@ int run_bench_overhead(const Config& cfg) {
             std::perror(("FATAL: failed to open " + path).c_str());
             return 1;
         }
-        ofs << "metric,ours_discrete,ours_continuous,unit\n"
+        ofs << "metric,irqware_d,irqware_c,unit\n"
             << std::fixed << std::setprecision(3)
             << "dataplane_no_irq," << disc_noirq_ns << "," << cont_noirq_ns << ",ns\n"
             << "dataplane_in_irq," << disc_inirq_ns << "," << cont_inirq_ns << ",ns\n"
@@ -893,9 +913,9 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
 
     // Control Plane on CPU 4 (pre-reserved trace buffer, zero runtime malloc).
     exp_ctrl::PolicyMode pol_mode = exp_ctrl::PolicyMode::kNone;
-    if (cfg.lock_name == "ours_discrete") {
+    if (cfg.lock_name == "irqware_d") {
         pol_mode = exp_ctrl::PolicyMode::kDiscrete;
-    } else if (cfg.lock_name == "ours_continuous") {
+    } else if (cfg.lock_name == "irqware_c") {
         pol_mode = exp_ctrl::PolicyMode::kContinuous;
     }
     const size_t max_trace_rows = static_cast<size_t>(cfg.duration_sec) * 120ULL + 128ULL;
@@ -944,7 +964,7 @@ void run_benchmark(const Config& cfg, double iters_per_us, BpfSession& bpf) {
     const uint64_t t_bench_start = exp_util::now_mono_ns();
     phase.store(1, std::memory_order_release);
 
-    // Measurement window on CPU 4 (10 ms Control Plane ticks for ours_discrete / ours_continuous).
+    // Measurement window on CPU 4 (10 ms Control Plane ticks for irqware_d / irqware_c).
     const uint64_t measure_end_ns =
         t_bench_start + static_cast<uint64_t>(cfg.duration_sec) * 1000000000ULL;
     if (pol_mode != exp_ctrl::PolicyMode::kNone) {
@@ -1342,7 +1362,7 @@ int main(int argc, char** argv) {
 
     const bool require_bpf =
         (cfg.mode == "veth" || cfg.lock_name == "flexguard" ||
-         cfg.lock_name == "ours_discrete" || cfg.lock_name == "ours_continuous");
+         cfg.lock_name == "irqware_d" || cfg.lock_name == "irqware_c");
 
     BpfSession bpf;
     if (require_bpf || file_exists(cfg.bpf_obj)) {
@@ -1372,10 +1392,10 @@ int main(int argc, char** argv) {
         run_benchmark<exp_lock::AdaptiveMutexLock>(cfg, iters_per_us, bpf);
     } else if (cfg.lock_name == "flexguard") {
         run_benchmark<exp_lock::FlexGuardLock>(cfg, iters_per_us, bpf);
-    } else if (cfg.lock_name == "ours_discrete") {
-        run_benchmark<exp_lock::OursDiscreteLock>(cfg, iters_per_us, bpf);
-    } else if (cfg.lock_name == "ours_continuous") {
-        run_benchmark<exp_lock::OursContinuousLock>(cfg, iters_per_us, bpf);
+    } else if (cfg.lock_name == "irqware_d") {
+        run_benchmark<exp_lock::IrqwareDiscreteLock>(cfg, iters_per_us, bpf);
+    } else if (cfg.lock_name == "irqware_c") {
+        run_benchmark<exp_lock::IrqwareContinuousLock>(cfg, iters_per_us, bpf);
     }
 
     return 0;
