@@ -34,9 +34,9 @@ from typing import Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-ALL_7_LOCKS = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c"]
-CORE_5_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
-QUICK_4_LOCKS = ["ttas", "flexguard", "irqware_d", "irqware_c"]
+ALL_7_LOCKS = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c", "irqware_p"]
+CORE_5_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c", "irqware_p"]
+QUICK_4_LOCKS = ["ttas", "flexguard", "irqware_d", "irqware_c", "irqware_p"]
 
 BURST_ORDER = ["none", "light", "short", "med", "boundary", "heavy", "extreme"]
 
@@ -48,6 +48,7 @@ ENVELOPE_SCENARIOS: Dict[str, Dict] = {
         "q_min": 60, "q_max": 450,
         "gap_peak": 500, "gap_edge": 1400,
         "bg_k": 4, "bg_gap": 2500,
+        "bimodal": False,
         "seed_base": 42,
     },
     "envmicro": {
@@ -56,6 +57,7 @@ ENVELOPE_SCENARIOS: Dict[str, Dict] = {
         "q_min": 30, "q_max": 180,
         "gap_peak": 450, "gap_edge": 1200,
         "bg_k": 0, "bg_gap": 2500,
+        "bimodal": False,
         "seed_base": 142,
     },
     "envstorm": {
@@ -64,7 +66,17 @@ ENVELOPE_SCENARIOS: Dict[str, Dict] = {
         "q_min": 150, "q_max": 800,
         "gap_peak": 450, "gap_edge": 1300,
         "bg_k": 6, "bg_gap": 2500,
+        "bimodal": False,
         "seed_base": 242,
+    },
+    "envbimodal": {
+        "k_min": 10, "k_max": 340,
+        "w_min": 120, "w_max": 600,
+        "q_min": 50, "q_max": 350,
+        "gap_peak": 450, "gap_edge": 1100,
+        "bg_k": 4, "bg_gap": 2500,
+        "bimodal": True,
+        "seed_base": 342,
     },
 }
 
@@ -171,6 +183,12 @@ class VethTrafficManager:
                 pass
             self.sender_proc = None
 
+    def set_rps_mask(self, mask_hex: str) -> None:
+        self.ensure_up()
+        rps_path = Path("/sys/class/net/veth_rx/queues/rx-0/rps_cpus")
+        if rps_path.exists():
+            rps_path.write_text(f"{mask_hex}\n")
+
     def start_sender(
         self,
         burst_pkts: int,
@@ -179,6 +197,7 @@ class VethTrafficManager:
         warmup_ms: int = 0,
         env_cfg: Optional[Dict] = None,
         env_log: Optional[Path] = None,
+        rss_flows: int = 1,
     ) -> None:
         self.ensure_up()
         self.stop_sender()
@@ -190,6 +209,7 @@ class VethTrafficManager:
             "--burst_pkts", str(burst_pkts),
             "--gap_us", str(gap_us),
             "--cpu", "5",
+            "--rss_flows", str(rss_flows),
             "--quiet",
         ]
         if env_cfg is not None:
@@ -208,6 +228,8 @@ class VethTrafficManager:
                 "--env_bg_k", str(env_cfg["bg_k"]),
                 "--env_bg_gap_us", str(env_cfg["bg_gap"]),
             ])
+            if env_cfg.get("bimodal", False):
+                cmd.append("--env_bimodal")
             if env_log is not None:
                 cmd.extend(["--env_log", str(env_log)])
         elif step_sec > 0:
@@ -282,6 +304,8 @@ def run_single_bench(
     burst_param: int = 0,
     fifo_period_us: int = 1000,
     fifo_burst_us: int = 200,
+    pressure_kappa: float = 2.0,
+    pressure_pcrit: float = 0.25,
 ) -> None:
     remove_tag_from_csv(out_dir / "summary.csv", tag)
     remove_tag_from_csv(out_dir / "per_core.csv", tag)
@@ -294,6 +318,8 @@ def run_single_bench(
         "--warmup_ms", str(warmup_ms),
         "--duration", str(duration_sec),
         "--cpark_us", str(cpark_us),
+        "--pressure_kappa", str(pressure_kappa),
+        "--pressure_pcrit", str(pressure_pcrit),
         "--mode", mode,
         "--out_dir", str(out_dir),
         "--tag", tag,
@@ -359,9 +385,33 @@ def build_sweep_plan(
         exp3_cs_list = []
         exp3_bursts = []
         exp3_locks = CORE_5_LOCKS
-        exp5_scenarios = ["envmixed", "envmicro", "envstorm"]
+        exp5_scenarios = ["envmixed", "envmicro", "envstorm", "envbimodal"]
         exp5_locks = ALL_7_LOCKS
         include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, False, False, True
+    elif preset == "gate4":
+        # Dedicated Gate 4 suite (~16 min): Exp 0 (3-way) + Exp 2 core + Exp 4 step + Exp 5 (incl. envbimodal)
+        dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
+        exp3_dur, exp3_reps = 3, 1
+        exp5_dur, exp5_reps = 10, 2
+        exp1_conds = []
+        exp2_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+        exp2_locks = CORE_5_LOCKS
+        exp3_cs_list = []
+        exp3_bursts = []
+        exp3_locks = CORE_5_LOCKS
+        exp5_scenarios = ["envmixed", "envbimodal", "envstorm"]
+        exp5_locks = CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, True, False, True, True
+        include_exp6 = False
+    elif preset == "adversarial":
+        # Exp 6 Red-Team Torture Suite (~5.5 min): 4 worst-case traps x 6 core locks x 2 reps (dur=6s)
+        dur, warmup_ms, reps, exp4_dur = 6, 500, 2, 12
+        exp3_dur, exp3_reps = 3, 1
+        exp5_dur, exp5_reps = 10, 2
+        exp1_conds, exp2_conds, exp3_cs_list, exp3_bursts, exp5_scenarios = [], [], [], [], []
+        exp2_locks, exp3_locks, exp5_locks = CORE_5_LOCKS, CORE_5_LOCKS, CORE_5_LOCKS
+        include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = False, False, False, False, False
+        include_exp6 = True
     elif preset == "standard":
         dur, warmup_ms, reps, exp4_dur = 5, 500, 3, 12
         exp3_dur, exp3_reps = 3, 1
@@ -388,6 +438,9 @@ def build_sweep_plan(
         exp5_scenarios = ["envmixed", "envmicro", "envstorm"]
         exp5_locks = ALL_7_LOCKS
         include_exp1, include_exp2, include_exp3, include_exp4, include_exp5 = True, True, True, True, True
+
+    if preset in ("quick", "pareto", "envelope", "standard", "full"):
+        include_exp6 = False
 
     jobs: List[Dict] = []
 
@@ -472,8 +525,57 @@ def build_sweep_plan(
                         "cs_us": main_cs_us, "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": exp5_dur,
                         "burst_pkts": sc["k_max"], "gap_us": sc["gap_peak"], "step_sec": 0, "rep": rep,
                         "env_cfg": env_cfg,
-                        "record_env_log": (rep == 1 and lock == "irqware_c"),
+                        "record_env_log": (rep == 1 and lock in ("irqware_p", "irqware_c") and (lock == "irqware_p" or "irqware_p" not in exp5_locks)),
                         "tag": f"exp5_{sc_name}_cs{main_cs_us}_{lock}_r{rep}",
+                    })
+
+    # Exp 6: Adversarial Red-Team Torture Tests (designed to expose failure boundaries of irqware_p/c/d!)
+    if (include_exp6 or only_exp == 6) and only_exp in (None, 6):
+        adv_dur = 6 if preset != "quick" else 3
+        adv_reps = 2 if preset != "quick" else 1
+        adv_locks = QUICK_4_LOCKS if preset == "quick" else CORE_5_LOCKS
+        adv_specs = [
+            # 1) All-4-Core RSS SoftIRQ Bombardment (rps_cpus=f, 16 UDP flows -> hits CPU 0..3 simultaneously!)
+            {
+                "cond": "advrss", "cs_us": main_cs_us, "k": 180, "gap": 350,
+                "rps_mask": "f", "rss_flows": 16, "env_cfg": None,
+            },
+            # 2) Ultra-Short 3..7ms Surprise Bombs (< 10ms Control Plane tick -> Phase-Lag Trap!)
+            {
+                "cond": "advlag", "cs_us": main_cs_us, "k": 340, "gap": 450,
+                "rps_mask": "1", "rss_flows": 1,
+                "env_cfg": {
+                    "k_min": 240, "k_max": 360, "w_min": 3, "w_max": 7,
+                    "q_min": 180, "q_max": 420, "gap_peak": 450, "gap_edge": 900,
+                    "bg_k": 0, "bg_gap": 2500, "bimodal": False, "seed_base": 501,
+                },
+            },
+            # 3) High-Frequency Ultra-Short SoftIRQ Rain (K=6, gap=100us -> D<<C_park False-Positive Trap!)
+            {
+                "cond": "advtiny", "cs_us": main_cs_us, "k": 6, "gap": 100,
+                "rps_mask": "1", "rss_flows": 1, "env_cfg": None,
+            },
+            # 4) Ultra-Short CS=2us Under Heavy Burst (9x below C_park -> Worst-Case P99/Throughput Trap!)
+            {
+                "cond": "advcs2", "cs_us": 2, "k": profiles["heavy"][0], "gap": profiles["heavy"][1],
+                "rps_mask": "1", "rss_flows": 1, "env_cfg": None,
+            },
+        ]
+        for sp in adv_specs:
+            for rep in range(1, adv_reps + 1):
+                for lock in adv_locks:
+                    ecfg = None
+                    if sp["env_cfg"] is not None:
+                        ecfg = dict(sp["env_cfg"])
+                        ecfg["seed"] = ecfg["seed_base"] + (rep - 1)
+                    jobs.append({
+                        "exp": 6, "cond": sp["cond"], "lock": lock, "mode": "veth",
+                        "cs_us": sp["cs_us"], "non_cs_us": 20, "warmup_ms": warmup_ms, "dur": adv_dur,
+                        "burst_pkts": sp["k"], "gap_us": sp["gap"], "step_sec": 0, "rep": rep,
+                        "rps_mask": sp["rps_mask"], "rss_flows": sp["rss_flows"],
+                        "env_cfg": ecfg,
+                        "record_env_log": (ecfg is not None and rep == 1 and lock == "irqware_p"),
+                        "tag": f"exp6_{sp['cond']}_cs{sp['cs_us']}_{lock}_r{rep}",
                     })
 
     if only_lock is not None:
@@ -482,11 +584,13 @@ def build_sweep_plan(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gate 3/4 Experimental Sweep Orchestrator (Exp 0..5 + Pareto + Envelope)")
-    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "envelope", "full"], default="quick")
-    parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4, 5], default=None)
+    parser = argparse.ArgumentParser(description="Gate 3/4 Experimental Sweep Orchestrator (Exp 0..6 + Pareto + Envelope + Adversarial)")
+    parser.add_argument("--preset", choices=["quick", "standard", "pareto", "envelope", "gate4", "adversarial", "full"], default="quick")
+    parser.add_argument("--only-exp", type=int, choices=[0, 1, 2, 3, 4, 5, 6], default=None)
     parser.add_argument("--only-lock", choices=ALL_7_LOCKS, default=None)
     parser.add_argument("--cpark_us", type=int, default=None, help="Override calibrated C_park in us (default: auto from Exp 0)")
+    parser.add_argument("--pressure_kappa", type=float, default=2.0, help="Gate 4 irqware_p proactive attenuation kappa (default: 2.0)")
+    parser.add_argument("--pressure_pcrit", type=float, default=0.25, help="Gate 4 irqware_p high-P fast-park threshold (default: 0.25)")
     parser.add_argument("--main_cs_us", type=int, default=12, help="Main cs_us for Exp 1/2/4 (default: 12us < C_park=18us)")
     parser.add_argument("--cs_grid", type=str, default="3,8,12,16,25,60", help="Comma-separated cs_us grid for Exp 3 Pareto")
     parser.add_argument("--out_dir", type=str, default="results/try02")
@@ -570,6 +674,8 @@ def main() -> int:
     meta.update({
         "preset": args.preset,
         "cpark_used_us": cpark_us,
+        "pressure_kappa": args.pressure_kappa,
+        "pressure_pcrit": args.pressure_pcrit,
         "main_cs_us": args.main_cs_us,
         "cs_grid": cs_grid,
         "profiles": {k: list(v) for k, v in profiles.items()},
@@ -589,8 +695,11 @@ def main() -> int:
     for idx, j in enumerate(jobs, 1):
         print(f"\n--- [{idx}/{len(jobs)}] Exp {j['exp']} | {j['tag']} (mode={j['mode']} cs={j['cs_us']}us K={j['burst_pkts']} gap={j['gap_us']}us dur={j['dur']}s) ---")
         if j["mode"] == "veth":
+            rps_mask = j.get("rps_mask", "1")
+            rss_flows = int(j.get("rss_flows", 1))
+            veth.set_rps_mask(rps_mask)
             if j.get("env_cfg") is not None:
-                # Exp 5: restart seeded random envelope fresh per run so all locks face the EXACT same waveform.
+                # Exp 5/6: restart seeded random envelope fresh per run so all locks face the EXACT same waveform.
                 env_log_path = (out_dir / f"{j['tag']}_env_trace.csv") if j.get("record_env_log") else None
                 veth.start_sender(
                     j["burst_pkts"],
@@ -598,17 +707,18 @@ def main() -> int:
                     warmup_ms=j["warmup_ms"] + 220,
                     env_cfg=j["env_cfg"],
                     env_log=env_log_path,
+                    rss_flows=rss_flows,
                 )
                 active_sender_cfg = None
             elif j["step_sec"] > 0:
                 # Exp 4: restart sender fresh per run so ON/OFF step timer aligns with bench measure phase.
                 # Add ~220ms to sender warmup_ms to cover CPU 4 calibration (~200ms) before bench warmup starts.
-                veth.start_sender(j["burst_pkts"], j["gap_us"], step_sec=j["step_sec"], warmup_ms=j["warmup_ms"] + 220)
+                veth.start_sender(j["burst_pkts"], j["gap_us"], step_sec=j["step_sec"], warmup_ms=j["warmup_ms"] + 220, rss_flows=rss_flows)
                 active_sender_cfg = None
             else:
-                desired = (j["burst_pkts"], j["gap_us"], 0)
+                desired = (j["burst_pkts"], j["gap_us"], rps_mask, rss_flows)
                 if active_sender_cfg != desired:
-                    veth.start_sender(j["burst_pkts"], j["gap_us"])
+                    veth.start_sender(j["burst_pkts"], j["gap_us"], rss_flows=rss_flows)
                     active_sender_cfg = desired
         else:
             if active_sender_cfg is not None or veth.sender_proc is not None:
@@ -627,6 +737,8 @@ def main() -> int:
             duration_sec=j["dur"],
             cpark_us=cpark_us,
             burst_param=j["burst_pkts"],
+            pressure_kappa=args.pressure_kappa,
+            pressure_pcrit=args.pressure_pcrit,
         )
 
         if j["step_sec"] > 0 or j.get("env_cfg") is not None:

@@ -443,4 +443,35 @@ private:
     const exp_ctrl::PolicyDoubleBuffer* policy_;
 };
 
+// 8) irqware_p: Variant P (Gate 4 — Dimensionless IRQ Pressure P(t) + 4-bin age table)
+//    Proactive pressure-attenuated spin budget + zero-clock high-P fast-park + mixed-envelope age lookup.
+class IrqwarePressureLock {
+public:
+    explicit IrqwarePressureLock(const LockContext& ctx)
+        : irq_map_(ctx.irq_map), policy_(ctx.policy) {
+        if (irq_map_ == nullptr || policy_ == nullptr) {
+            std::fprintf(stderr, "FATAL: IrqwarePressureLock requires irq_stats_map and policy\n");
+            std::exit(1);
+        }
+    }
+
+    inline void lock(int my_cpu) {
+        const exp_ctrl::PolicyDoubleBuffer& pol = *policy_;
+        const volatile struct irq_cpu_stats* imap = irq_map_;
+        futex_lock_.lock_with_policy(my_cpu, [&pol, imap](int32_t oc) -> uint64_t {
+            return exp_ctrl::get_pressure_spin_budget(oc, pol, imap);
+        });
+    }
+    inline void on_enter_cs(int /*my_cpu*/) {}
+    inline void on_exit_cs(int /*my_cpu*/) {}
+    inline void unlock() {
+        futex_lock_.unlock();
+    }
+
+private:
+    IrqAwareFutexLock futex_lock_;
+    const volatile struct irq_cpu_stats* irq_map_;
+    const exp_ctrl::PolicyDoubleBuffer* policy_;
+};
+
 }  // namespace exp_lock

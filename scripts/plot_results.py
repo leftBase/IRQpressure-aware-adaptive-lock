@@ -24,8 +24,8 @@ from matplotlib.colors import ListedColormap
 import numpy as np
 import pandas as pd
 
-LOCK_ORDER = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c"]
-CORE_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c"]
+LOCK_ORDER = ["ttas", "backoff", "mutex", "adaptive", "flexguard", "irqware_d", "irqware_c", "irqware_p"]
+CORE_LOCKS = ["ttas", "mutex", "flexguard", "irqware_d", "irqware_c", "irqware_p"]
 BURST_ORDER = ["none", "light", "short", "med", "boundary", "heavy", "extreme"]
 
 LOCK_LABELS = {
@@ -36,6 +36,7 @@ LOCK_LABELS = {
     "flexguard": "FlexGuard",
     "irqware_d": "IRQware-D",
     "irqware_c": "IRQware-C",
+    "irqware_p": "IRQware-P",
 }
 LOCK_COLORS = {
     "ttas": "#4c566a",
@@ -45,6 +46,7 @@ LOCK_COLORS = {
     "flexguard": "#b48ead",
     "irqware_d": "#2b8cbe",
     "irqware_c": "#d95f02",
+    "irqware_p": "#1b9e77",
 }
 LOCK_MARKERS = {
     "ttas": "s",
@@ -54,6 +56,7 @@ LOCK_MARKERS = {
     "flexguard": "X",
     "irqware_d": "o",
     "irqware_c": "*",
+    "irqware_p": "P",
 }
 
 TAG_RE = re.compile(r"^exp(?P<exp>\d+)_(?P<cond>[a-z0-9]+)_cs(?P<cs>\d+)_(?P<lock>[a-z0-9_]+)_r(?P<rep>\d+)$")
@@ -129,40 +132,56 @@ def plot_fig0_overhead(in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
     df = pd.read_csv(ovh_path)
     df.to_csv(fig_dir / "fig0_overhead_table.csv", index=False)
 
+    has_p = "irqware_p" in df.columns
     dp = df[df["unit"] == "ns"].copy()
     cp = df[df["unit"] == "us"].copy()
 
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+    fig, axes = plt.subplots(1, 2, figsize=(11.5 if has_p else 10.5, 4.2))
 
     ax = axes[0]
     if not dp.empty:
         x = np.arange(len(dp))
-        w = 0.34
-        b1 = ax.bar(x - w / 2, dp["irqware_d"], w, label="IRQware-D (Discrete)", color=LOCK_COLORS["irqware_d"])
-        b2 = ax.bar(x + w / 2, dp["irqware_c"], w, label="IRQware-C (Continuous)", color=LOCK_COLORS["irqware_c"])
-        ax.set_xticks(x)
-        ax.set_xticklabels(["No IRQ\n(0% load)", "In IRQ\n(active SoftIRQ)"][:len(dp)])
-        ax.set_ylabel("Fast-Path Lookup Latency (ns)")
-        ax.set_title("Data Plane Budget Lookup (10M iters)")
-        ax.legend(frameon=True)
-        for bars in (b1, b2):
+        variants = [("irqware_d", "IRQware-D (Discrete)"), ("irqware_c", "IRQware-C (Continuous)")]
+        if has_p:
+            variants.append(("irqware_p", "IRQware-P (Pressure)"))
+        w = 0.78 / len(variants)
+        lbl_map = {
+            "dataplane_no_irq": "No IRQ\n(0% load)",
+            "dataplane_in_irq": "In IRQ\n(High-P Fast)",
+            "dataplane_in_irq_mixed": "In IRQ\n(Mixed 4-Bin)",
+        }
+        for vi, (col_name, lbl) in enumerate(variants):
+            offset = (vi - (len(variants) - 1) / 2.0) * w
+            bars = ax.bar(x + offset, dp[col_name], w, label=lbl, color=LOCK_COLORS[col_name])
             for bar in bars:
                 h = bar.get_height()
-                ax.annotate(f"{h:.2f} ns", (bar.get_x() + bar.get_width() / 2, h),
-                            ha="center", va="bottom", fontsize=8.5, xytext=(0, 3), textcoords="offset points")
+                ax.annotate(f"{h:.2f}", (bar.get_x() + bar.get_width() / 2, h),
+                            ha="center", va="bottom", fontsize=7.8, xytext=(0, 2), textcoords="offset points")
+        ax.set_xticks(x)
+        ax.set_xticklabels([lbl_map.get(m, m) for m in dp["metric"]])
+        ax.set_ylabel("Fast-Path Lookup Latency (ns)")
+        ax.set_title("Data Plane Budget Lookup (10M iters)")
+        ax.legend(frameon=True, fontsize=8.0)
 
     ax = axes[1]
     if not cp.empty:
         row = cp.iloc[0]
-        vals = [float(row["irqware_d"]), float(row["irqware_c"])]
-        bars = ax.bar(["Discrete\n(8-grid CDF)", "Continuous\n(O(M log M), M=128)"], vals,
-                      width=0.45, color=[LOCK_COLORS["irqware_d"], LOCK_COLORS["irqware_c"]])
+        if has_p:
+            labels = ["Discrete\n(8-grid)", "Continuous\n(CDF M=128)", "Pressure\n(CDF + 64-ring)"]
+            vals = [float(row["irqware_d"]), float(row["irqware_c"]), float(row["irqware_p"])]
+            cols = [LOCK_COLORS["irqware_d"], LOCK_COLORS["irqware_c"], LOCK_COLORS["irqware_p"]]
+        else:
+            labels = ["Discrete\n(8-grid CDF)", "Continuous\n(O(M log M), M=128)"]
+            vals = [float(row["irqware_d"]), float(row["irqware_c"])]
+            cols = [LOCK_COLORS["irqware_d"], LOCK_COLORS["irqware_c"]]
+        bars = ax.bar(labels, vals, width=0.45, color=cols)
         ax.set_ylabel("CDF Solver Time (µs / 10 ms tick)")
         ax.set_title("Control Plane Solver Overhead (CPU 4)")
+        ax.set_ylim(0, max(vals) * 1.35)
         for bar in bars:
             h = bar.get_height()
             ax.annotate(f"{h:.3f} µs", (bar.get_x() + bar.get_width() / 2, h),
-                        ha="center", va="bottom", fontsize=9, xytext=(0, 3), textcoords="offset points")
+                        ha="center", va="bottom", fontsize=8.8, xytext=(0, 3), textcoords="offset points")
 
     cpark_txt = (
         f"Calibrated C_park:\n"
@@ -308,7 +327,7 @@ def plot_fig2_main_7locks(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> bool
 
     # (d) Mode A (fifo99) vs Mode B (heavy) FlexGuard Blind-Spot Contrast
     ax = axes[1, 1]
-    contrast_locks = [l for l in ("ttas", "flexguard", "irqware_d", "irqware_c") if l in sub["lock"].unique()]
+    contrast_locks = [l for l in ("ttas", "flexguard", "irqware_d", "irqware_c", "irqware_p") if l in sub["lock"].unique()]
     contrast_conds = [c for c in ("fifo99", "heavy") if c in sub["cond"].unique()]
     if contrast_locks and contrast_conds:
         cx = np.arange(len(contrast_conds))
@@ -504,7 +523,7 @@ def plot_fig4_dynamic_step(df: pd.DataFrame, in_dir: Path, fig_dir: Path, meta: 
     h2, l2 = ax1r.get_legend_handles_labels()
     axes[1].legend(h1 + h2, l1 + l2, ncol=2, loc="upper right", frameon=True, fontsize=8.0)
 
-    for lk in ("ttas", "flexguard", "irqware_d", "irqware_c"):
+    for lk in ("ttas", "flexguard", "irqware_d", "irqware_c", "irqware_p"):
         rows = sub[sub["lock"] == lk]
         if rows.empty:
             continue
@@ -776,7 +795,7 @@ def plot_fig7_envelope_timeseries(df: pd.DataFrame, in_dir: Path, fig_dir: Path,
         print("[skip] fig7_envelope_timeseries.png (no Exp 5 rows)")
         return False
 
-    sc_order = [s for s in ("envmixed", "envstorm", "envmicro") if s in sub["cond"].unique()]
+    sc_order = [s for s in ("envbimodal", "envmixed", "envstorm", "envmicro") if s in sub["cond"].unique()]
     if not sc_order:
         sc_order = sorted(sub["cond"].dropna().unique().tolist())
     sc = sc_order[0]
@@ -790,17 +809,18 @@ def plot_fig7_envelope_timeseries(df: pd.DataFrame, in_dir: Path, fig_dir: Path,
     fig, axes = plt.subplots(3, 1, figsize=(12.2, 8.8), sharex=True)
 
     # Row 1: Ground-truth Envelope K(t) + CPU 0 SoftIRQ Pressure (%)
-    c_rows = sc_sub[sc_sub["lock"] == "irqware_c"]
     env_df = None
-    if not c_rows.empty:
-        c_tag = c_rows.iloc[0]["tag"]
-        ep = in_dir / f"{c_tag}_env_trace.csv"
-        if ep.exists():
-            env_df = pd.read_csv(ep)
-            axes[0].fill_between(env_df["time_ms"], 0, env_df["k_sent"], color="#fdae6b", alpha=0.45,
-                                 label="Ground-Truth Envelope Burst K(t) (pkts)")
-            axes[0].plot(env_df["time_ms"], env_df["k_sent"], color="#d94801", linewidth=1.2)
-            axes[0].set_ylabel("Envelope Burst K (pkts)", color="#d94801")
+    for env_lk in ("irqware_p", "irqware_c"):
+        e_rows = sc_sub[sc_sub["lock"] == env_lk]
+        if not e_rows.empty:
+            ep = in_dir / f"{e_rows.iloc[0]['tag']}_env_trace.csv"
+            if ep.exists():
+                env_df = pd.read_csv(ep)
+                axes[0].fill_between(env_df["time_ms"], 0, env_df["k_sent"], color="#fdae6b", alpha=0.45,
+                                     label="Ground-Truth Envelope Burst K(t) (pkts)")
+                axes[0].plot(env_df["time_ms"], env_df["k_sent"], color="#d94801", linewidth=1.2)
+                axes[0].set_ylabel("Envelope Burst K (pkts)", color="#d94801")
+                break
 
     ax0r = axes[0].twinx() if env_df is not None else axes[0]
     ax1r = axes[1].twinx()
@@ -844,7 +864,7 @@ def plot_fig7_envelope_timeseries(df: pd.DataFrame, in_dir: Path, fig_dir: Path,
     axes[1].legend(h1 + h2, l1 + l2, ncol=2, loc="upper right", frameon=True, fontsize=8.0)
 
     # Row 3: Rolling 250ms Wait P99
-    for lk in ("ttas", "flexguard", "irqware_d", "irqware_c"):
+    for lk in ("ttas", "flexguard", "irqware_d", "irqware_c", "irqware_p"):
         rows = sc_sub[sc_sub["lock"] == lk]
         if rows.empty:
             continue
@@ -877,13 +897,14 @@ def plot_fig8_envelope_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
         print("[skip] fig8_envelope_7locks.png (no Exp 5 rows)")
         return False
 
-    sc_order = [s for s in ("envmixed", "envmicro", "envstorm") if s in sub["cond"].unique()]
+    sc_order = [s for s in ("envmixed", "envmicro", "envstorm", "envbimodal") if s in sub["cond"].unique()]
     if not sc_order:
         sc_order = sorted(sub["cond"].dropna().unique().tolist())
     sc_labels = {
         "envmixed": "Mixed\n(50-450ms, K=25..320)",
         "envmicro": "Micro-Spikes\n(25-140ms, K=40..280)",
         "envstorm": "Storms\n(150-700ms, K=80..380)",
+        "envbimodal": "Bimodal\n(75% Tiny + 25% Heavy)",
     }
     locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
     cs_exp5 = int(sub["cs_us"].mode().iloc[0])
@@ -940,9 +961,233 @@ def plot_fig8_envelope_7locks(df: pd.DataFrame, fig_dir: Path) -> bool:
     ax.set_title("(d) Random Envelope Pareto Space (Throughput vs BG CPU)")
     ax.legend(ncol=2, frameon=True, loc="best", fontsize=8.0)
 
-    fig.suptitle(f"Fig 8. Exp 5 — 7-Lock Comparison Under Aperiodic Random Envelopes (cs={cs_exp5}µs, 3 Seeds)", y=1.01)
+    fig.suptitle(f"Fig 8. Exp 5 — Lock Comparison Under Aperiodic Random Envelopes (cs={cs_exp5}µs)", y=1.01)
     fig.tight_layout()
     out = fig_dir / "fig8_envelope_7locks.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_fig9_irqware_p_dynamics(df: pd.DataFrame, in_dir: Path, fig_dir: Path, meta: Dict) -> bool:
+    """Gate 4 Showcase: Dimensionless IRQ Pressure P(t) dynamics & D vs C vs P 3-generation comparison."""
+    p_rows = df[df["lock"] == "irqware_p"]
+    if p_rows.empty:
+        print("[skip] fig9_irqware_p_dynamics.png (no irqware_p rows)")
+        return False
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 9.2))
+    pcrit = float(meta.get("pressure_pcrit", 0.25))
+
+    # Pick richest dynamic trace for irqware_p (prefer Exp 4 step, else Exp 5 envbimodal/envmixed)
+    trace_row = None
+    for exp_cand, cond_cand in ((4, "step"), (5, "envbimodal"), (5, "envmixed"), (5, "envstorm")):
+        cand = p_rows[(p_rows["exp"] == exp_cand) & (p_rows["cond"] == cond_cand)]
+        if not cand.empty:
+            trace_row = cand.iloc[0]
+            break
+    if trace_row is None:
+        trace_row = p_rows.iloc[0]
+
+    cp_p = in_dir / f"{trace_row['tag']}_ctrl_trace.csv"
+    t_exp = int(trace_row["exp"])
+    t_cond = str(trace_row["cond"])
+
+    # (a) Dimensionless IRQ Pressure P(t) & Severity S(t) time-series
+    ax = axes[0, 0]
+    if cp_p.exists():
+        cdf_p = pd.read_csv(cp_p)
+        if "pressure_P" in cdf_p.columns:
+            ax.plot(cdf_p["time_ms"], cdf_p["pressure_P"], color=LOCK_COLORS["irqware_p"],
+                    linewidth=1.8, label="IRQ Pressure P(t) (dimensionless)")
+            ax.axhline(pcrit, color="#c0392b", linestyle="--", linewidth=1.2, label=f"P_crit = {pcrit:.2f}")
+            axr = ax.twinx()
+            axr.plot(cdf_p["time_ms"], cdf_p["severity_S"], color="#8c2d04", linestyle=":",
+                     linewidth=1.4, alpha=0.85, label="Severity S(t) = D_eff / C_park (right)")
+            axr.axhline(1.0, color="#8c2d04", linestyle="-.", linewidth=0.9, alpha=0.5)
+            axr.set_ylabel("Severity S(t) = D_eff / C_park", color="#8c2d04")
+            axr.grid(False)
+            h1, l1 = ax.get_legend_handles_labels()
+            h2, l2 = axr.get_legend_handles_labels()
+            ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, fontsize=8.0)
+        ax.set_xlabel("Elapsed Measurement Time (ms)")
+        ax.set_ylabel("Dimensionless IRQ Pressure P(t)")
+        ax.set_title(f"(a) IRQware-P Physical Telemetry: P(t) & S(t) (Exp {t_exp} {t_cond})")
+
+    # (b) Proactive Spin Budget Attenuation: D vs C vs P on same dynamic scenario
+    ax = axes[0, 1]
+    for lk, ls, lw in (("irqware_d", "--", 1.3), ("irqware_c", ":", 1.6), ("irqware_p", "-", 2.0)):
+        cand = df[(df["exp"] == t_exp) & (df["cond"] == t_cond) & (df["lock"] == lk)]
+        if cand.empty:
+            continue
+        cp = in_dir / f"{cand.iloc[0]['tag']}_ctrl_trace.csv"
+        if not cp.exists():
+            continue
+        cdf = pd.read_csv(cp)
+        ax.plot(cdf["time_ms"], cdf["tau_base_us"], color=LOCK_COLORS[lk], linestyle=ls,
+                linewidth=lw, label=f"{LOCK_LABELS[lk]} normal budget (µs)")
+    ax.set_xlabel("Elapsed Measurement Time (ms)")
+    ax.set_ylabel("Normal Spin Budget τ_normal (µs)")
+    ax.set_title(f"(b) Proactive Budget Attenuation: D vs C vs P (Exp {t_exp} {t_cond})")
+    ax.legend(frameon=True, fontsize=8.5)
+
+    # (c) 3-Generation Head-to-Head BG CPU Preservation across all common regimes
+    ax = axes[1, 0]
+    gen3 = df[df["lock"].isin(["irqware_d", "irqware_c", "irqware_p"]) & df["exp"].isin([2, 5])].copy()
+    cond_order = [c for c in ("none", "short", "boundary", "heavy", "fifo99", "envmixed", "envbimodal", "envstorm")
+                  if c in gen3["cond"].unique()]
+    if cond_order:
+        x = np.arange(len(cond_order))
+        w = 0.25
+        for li, lk in enumerate(("irqware_d", "irqware_c", "irqware_p")):
+            meds, lo, hi = [], [], []
+            for cond in cond_order:
+                m, l_e, h_e = med_iqr(gen3[(gen3["cond"] == cond) & (gen3["lock"] == lk)]["avg_bg_cpu_pct"])
+                meds.append(m)
+                lo.append(l_e)
+                hi.append(h_e)
+            ax.bar(x + (li - 1) * w, meds, w, yerr=[lo, hi], capsize=2,
+                   label=LOCK_LABELS[lk], color=LOCK_COLORS[lk])
+        ax.set_xticks(x)
+        ax.set_xticklabels([c.replace("env", "env\n") for c in cond_order], fontsize=8.2)
+        ax.set_ylabel("Avg BG Worker CPU Preservation (%)")
+        ax.set_title("(c) 3-Generation BG Preservation: D vs C vs P")
+        ax.legend(frameon=True)
+
+    # (d) 3-Generation Throughput Retention (% of TTAS) vs BG CPU across IRQ regimes
+    ax = axes[1, 1]
+    cmp_df = df[df["exp"].isin([2, 5]) & (df["cond"] != "none")].copy()
+    if not cmp_df.empty:
+        agg = cmp_df.groupby(["exp", "cond", "lock"])[["total_lock_ops_s", "avg_bg_cpu_pct"]].median().reset_index()
+        max_l = agg.groupby(["exp", "cond"])["total_lock_ops_s"].transform("max")
+        agg["rel_lock_pct"] = 100.0 * agg["total_lock_ops_s"] / np.maximum(max_l, 1e-6)
+        for lk in ("ttas", "flexguard", "mutex", "irqware_d", "irqware_c", "irqware_p"):
+            pts = agg[agg["lock"] == lk]
+            if pts.empty:
+                continue
+            sz = 120 if lk == "irqware_p" else (90 if lk in ("irqware_d", "irqware_c") else 55)
+            ax.scatter(pts["rel_lock_pct"], pts["avg_bg_cpu_pct"], s=sz,
+                       color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk],
+                       edgecolors="black" if lk.startswith("irqware") else "white",
+                       linewidths=0.7, alpha=0.88, label=LOCK_LABELS[lk])
+        ax.set_xlabel("Relative Lock Throughput (% of Regime Max)")
+        ax.set_ylabel("Avg BG Worker CPU Preservation (%)")
+        ax.set_title("(d) Gate 4 Pareto Space: IRQware-D vs C vs P")
+        ax.set_xlim(35, 104)
+        ax.legend(ncol=2, frameon=True, loc="lower left", fontsize=8.2)
+
+    fig.suptitle("Fig 9. Gate 4 — IRQware-P Physical Pressure Dynamics & 3-Generation Comparison", y=1.01)
+    fig.tight_layout()
+    out = fig_dir / "fig9_irqware_p_dynamics.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_fig10_adversarial(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_dir: Path) -> bool:
+    """Exp 6 Adversarial Red-Team Stress Suite: Expose failure boundaries honestly."""
+    sub = df[df["exp"] == 6].copy()
+    if sub.empty:
+        print("[skip] fig10_adversarial_redteam.png (no Exp 6 rows)")
+        return False
+
+    conds = [c for c in ("advrss", "advlag", "advtiny", "advcs2") if c in sub["cond"].unique()]
+    if not conds:
+        conds = sorted(sub["cond"].dropna().unique().tolist())
+    cond_labels = {
+        "advrss": "All-4-Core RSS\n(rps=0xf, 16 flows)",
+        "advlag": "3-7ms Surprise\n(<10ms Phase-Lag)",
+        "advtiny": "Tiny 5µs Rain\n(False-Pos Trap)",
+        "advcs2": "Ultra-Short CS\n(cs=2µs, Heavy)",
+    }
+    locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 9.0))
+    x = np.arange(len(conds))
+    w = 0.80 / max(1, len(locks))
+
+    # (a) Throughput Retention (% of TTAS)
+    ax = axes[0, 0]
+    ttas_med = {c: float(sub[(sub["cond"] == c) & (sub["lock"] == "ttas")]["total_lock_ops_s"].median()) for c in conds}
+    for li, lk in enumerate(locks):
+        vals = []
+        for c in conds:
+            m = float(sub[(sub["cond"] == c) & (sub["lock"] == lk)]["total_lock_ops_s"].median())
+            base = ttas_med.get(c, 1.0)
+            vals.append(100.0 * m / base if base > 0 and not np.isnan(m) else 0.0)
+        offset = (li - (len(locks) - 1) / 2.0) * w
+        ax.bar(x + offset, vals, w, label=LOCK_LABELS[lk], color=LOCK_COLORS[lk], edgecolor="white", linewidth=0.4)
+    ax.axhline(97.0, color="#c0392b", linestyle="--", linewidth=1.1, label="97% Retention Line")
+    ax.set_xticks(x)
+    ax.set_xticklabels([cond_labels.get(c, c) for c in conds], fontsize=8.5)
+    ax.set_ylabel("Throughput Retention vs TTAS (%)")
+    ax.set_title("(a) Adversarial Throughput Retention (Catches False-Positive Over-Parking)")
+    ax.set_ylim(0, 112)
+    ax.legend(ncol=3, frameon=True, loc="lower left", fontsize=7.8)
+
+    # (b) BG CPU Preservation (%)
+    ax = axes[0, 1]
+    for li, lk in enumerate(locks):
+        meds, lo, hi = [], [], []
+        for c in conds:
+            m, l_e, h_e = med_iqr(sub[(sub["cond"] == c) & (sub["lock"] == lk)]["avg_bg_cpu_pct"])
+            meds.append(m)
+            lo.append(l_e)
+            hi.append(h_e)
+        offset = (li - (len(locks) - 1) / 2.0) * w
+        ax.bar(x + offset, meds, w, yerr=[lo, hi], capsize=2,
+               label=LOCK_LABELS[lk], color=LOCK_COLORS[lk], edgecolor="white", linewidth=0.4)
+    ax.set_xticks(x)
+    ax.set_xticklabels([cond_labels.get(c, c) for c in conds], fontsize=8.5)
+    ax.set_ylabel("Avg BG Worker CPU (%)")
+    ax.set_title("(b) Background CPU Preservation Under Hostile Conditions")
+
+    # (c) Wait Tail P99 Ratio vs TTAS (Honest Tail-Latency Tradeoff)
+    ax = axes[1, 0]
+    ttas_p99 = {c: float(sub[(sub["cond"] == c) & (sub["lock"] == "ttas")]["p99_wait_ns"].median()) for c in conds}
+    for li, lk in enumerate(locks):
+        vals = []
+        for c in conds:
+            m = float(sub[(sub["cond"] == c) & (sub["lock"] == lk)]["p99_wait_ns"].median())
+            base = ttas_p99.get(c, 1.0)
+            vals.append(m / base if base > 0 and not np.isnan(m) else 0.0)
+        offset = (li - (len(locks) - 1) / 2.0) * w
+        ax.bar(x + offset, vals, w, label=LOCK_LABELS[lk], color=LOCK_COLORS[lk], edgecolor="white", linewidth=0.4)
+    ax.axhline(1.0, color="#333", linestyle="--", linewidth=1.0)
+    ax.set_xticks(x)
+    ax.set_xticklabels([cond_labels.get(c, c) for c in conds], fontsize=8.5)
+    ax.set_ylabel("Wait P99 Ratio vs TTAS (1.0x = Same)")
+    ax.set_title("(c) Wait Tail P99 Inflation Ratio vs TTAS (Lower = Better)")
+
+    # (d) Jain's Fairness Index across CPU 0..3 from per_core.csv
+    ax = axes[1, 1]
+    if pc_df is not None and not pc_df.empty:
+        sub_tags = set(sub["tag"].unique())
+        pc_sub = pc_df[pc_df["tag"].isin(sub_tags)].copy()
+        jain_rows = []
+        for tag, grp in pc_sub.groupby("tag"):
+            ops = grp["lock_ops_s"].to_numpy(dtype=float)
+            denom = len(ops) * float(np.sum(ops ** 2))
+            jfi = (float(np.sum(ops)) ** 2 / denom) if denom > 0 else 1.0
+            jain_rows.append({"tag": tag, "jfi": jfi})
+        jdf = sub[["tag", "cond", "lock"]].merge(pd.DataFrame(jain_rows), on="tag", how="left")
+        for li, lk in enumerate(locks):
+            vals = [float(jdf[(jdf["cond"] == c) & (jdf["lock"] == lk)]["jfi"].median()) for c in conds]
+            offset = (li - (len(locks) - 1) / 2.0) * w
+            ax.bar(x + offset, vals, w, label=LOCK_LABELS[lk], color=LOCK_COLORS[lk], edgecolor="white", linewidth=0.4)
+        ax.set_xticks(x)
+        ax.set_xticklabels([cond_labels.get(c, c) for c in conds], fontsize=8.5)
+        ax.set_ylabel("Jain's Fairness Index (CPU 0..3, 1.0 = Ideal)")
+        ax.set_ylim(0.75, 1.02)
+        ax.set_title("(d) Multi-Core Fairness Across CPU 0..3 (Catches Starvation/Convoy)")
+    else:
+        ax.set_visible(False)
+
+    fig.suptitle("Fig 10. Exp 6 — Adversarial Red-Team Torture Suite (Worst-Case Failure Boundaries)", y=1.01)
+    fig.tight_layout()
+    out = fig_dir / "fig10_adversarial_redteam.png"
     fig.savefig(out, bbox_inches="tight")
     plt.close(fig)
     print(f"[ok] {out}")
@@ -1008,6 +1253,10 @@ def main() -> int:
     if plot_fig7_envelope_timeseries(df, in_dir, fig_dir, meta):
         generated += 1
     if plot_fig8_envelope_7locks(df, fig_dir):
+        generated += 1
+    if plot_fig9_irqware_p_dynamics(df, in_dir, fig_dir, meta):
+        generated += 1
+    if plot_fig10_adversarial(df, pc_df, fig_dir):
         generated += 1
 
     print(f"\n[plot] Generated {generated} figure(s) in {fig_dir}/")

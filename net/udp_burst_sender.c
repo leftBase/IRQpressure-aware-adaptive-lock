@@ -214,6 +214,7 @@ static void print_usage(const char *prog)
             "  --gap_us <int>            Inter-burst period/gap in us G (default: 1000)\n"
             "  --pkt_bytes <int>         UDP payload size in bytes (default: 64)\n"
             "  --cpu <int>               CPU to pin sender (default: 5)\n"
+            "  --rss_flows <int>         Number of UDP source-port flows for multi-CPU RPS (default: 1, max: 32)\n"
             "  --warmup_ms <int>         Initial quiet warmup ms before step/envelope starts (default: 0)\n"
             "  --step_sec <int>          Dynamic ON/OFF toggle period in sec (0=always ON; Exp 4 uses 3)\n"
             "  --duration <sec>          Run duration in sec (0=until SIGTERM/SIGINT)\n"
@@ -232,6 +233,7 @@ static void print_usage(const char *prog)
             "  --env_gap_edge_us <int>   Sub-burst gap at envelope edges in us (default: 1400)\n"
             "  --env_bg_k <int>          Background trickle packets during quiet valleys (default: 0)\n"
             "  --env_bg_gap_us <int>     Background trickle gap in us (default: 2500)\n"
+            "  --env_bimodal             Bimodal mixture inside envelopes (75%% tiny k_min + 25%% heavy k_max)\n"
             "  --env_log <path>          Write 10ms ground-truth envelope waveform CSV on exit\n",
             prog);
 }
@@ -290,6 +292,7 @@ int main(int argc, char **argv)
     int gap_us = 1000;
     int pkt_bytes = 64;
     int cpu = 5;
+    int rss_flows = 1;
     int warmup_ms = 0;
     int step_sec = 0;
     int duration_sec = 0;
@@ -308,6 +311,7 @@ int main(int argc, char **argv)
     int env_gap_edge_us = 1400;
     int env_bg_k = 0;
     int env_bg_gap_us = 2500;
+    int env_bimodal = 0;
     const char *env_log_path = NULL;
 
     for (int i = 1; i < argc; ++i) {
@@ -323,6 +327,8 @@ int main(int argc, char **argv)
             pkt_bytes = parse_int("--pkt_bytes", argv[++i]);
         } else if (strcmp(argv[i], "--cpu") == 0 && i + 1 < argc) {
             cpu = parse_int("--cpu", argv[++i]);
+        } else if (strcmp(argv[i], "--rss_flows") == 0 && i + 1 < argc) {
+            rss_flows = parse_int("--rss_flows", argv[++i]);
         } else if (strcmp(argv[i], "--warmup_ms") == 0 && i + 1 < argc) {
             warmup_ms = parse_int("--warmup_ms", argv[++i]);
         } else if (strcmp(argv[i], "--step_sec") == 0 && i + 1 < argc) {
@@ -355,6 +361,8 @@ int main(int argc, char **argv)
             env_bg_k = parse_int("--env_bg_k", argv[++i]);
         } else if (strcmp(argv[i], "--env_bg_gap_us") == 0 && i + 1 < argc) {
             env_bg_gap_us = parse_int("--env_bg_gap_us", argv[++i]);
+        } else if (strcmp(argv[i], "--env_bimodal") == 0) {
+            env_bimodal = 1;
         } else if (strcmp(argv[i], "--env_log") == 0 && i + 1 < argc) {
             env_log_path = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -368,7 +376,7 @@ int main(int argc, char **argv)
     }
 
     if (burst_pkts <= 0 || burst_pkts > MAX_BURST_CAP || gap_us < 0 || pkt_bytes <= 0 || pkt_bytes > 1472 ||
-        warmup_ms < 0 || step_sec < 0 || duration_sec < 0) {
+        rss_flows <= 0 || rss_flows > 32 || warmup_ms < 0 || step_sec < 0 || duration_sec < 0) {
         fprintf(stderr, "FATAL: invalid sender parameters\n");
         return 1;
     }
@@ -397,31 +405,32 @@ int main(int argc, char **argv)
     /* Minimize Linux kernel timer slack (default 50 us -> 1 ns) for accurate pacing. */
     prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
 
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        perror("FATAL: socket(SOCK_DGRAM)");
-        return 1;
-    }
-
-    int sndbuf = 4 * 1024 * 1024;
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
-        perror("WARNING: setsockopt(SO_SNDBUF)");
-    }
-
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, dst_ip, &dst.sin_addr) != 1) {
         fprintf(stderr, "FATAL: invalid destination IP '%s'\n", dst_ip);
-        close(fd);
         return 1;
     }
 
-    if (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
-        perror("FATAL: connect(UDP)");
-        close(fd);
-        return 1;
+    int fds[32];
+    int sndbuf = 4 * 1024 * 1024;
+    for (int f = 0; f < rss_flows; ++f) {
+        fds[f] = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fds[f] < 0) {
+            perror("FATAL: socket(SOCK_DGRAM)");
+            for (int j = 0; j < f; ++j) close(fds[j]);
+            return 1;
+        }
+        if (setsockopt(fds[f], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
+            perror("WARNING: setsockopt(SO_SNDBUF)");
+        }
+        if (connect(fds[f], (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+            perror("FATAL: connect(UDP)");
+            for (int j = 0; j <= f; ++j) close(fds[j]);
+            return 1;
+        }
     }
 
     int alloc_k = burst_pkts;
@@ -440,13 +449,13 @@ int main(int argc, char **argv)
         env_logs = (struct env_log_row *)calloc(MAX_ENV_LOG_ROWS, sizeof(struct env_log_row));
         if (!env_logs) {
             perror("FATAL: calloc(env_logs)");
-            close(fd);
+            for (int f = 0; f < rss_flows; ++f) close(fds[f]);
             return 1;
         }
     }
     if (!payload || !iovs || !msgs) {
         perror("FATAL: calloc");
-        close(fd);
+        for (int f = 0; f < rss_flows; ++f) close(fds[f]);
         return 1;
     }
     memset(payload, 0x5A, (size_t)pkt_bytes);
@@ -491,7 +500,8 @@ int main(int argc, char **argv)
             }
 
             if (send_active) {
-                if (send_k_packets(fd, msgs, burst_pkts, &total_pkts) < 0) {
+                int cur_fd = fds[total_bursts % (uint64_t)rss_flows];
+                if (send_k_packets(cur_fd, msgs, burst_pkts, &total_pkts) < 0) {
                     perror("FATAL: sendmmsg");
                     break;
                 }
@@ -574,7 +584,17 @@ int main(int argc, char **argv)
                 double u = (double)(now >= env_start_ns ? (now - env_start_ns) : 0ULL) / dur_ns;
                 amp = eval_envelope(u, env_u_peak, env_shape);
                 double jitter = 1.0 + rng_uniform(&rng, -0.12, 0.12);
-                double raw_k = (double)(env_bg_k > 4 ? env_bg_k : 4) + (env_peak_k - 4.0) * amp * jitter;
+                double raw_k = 0.0;
+                if (env_bimodal) {
+                    /* Bimodal mixture: 75% harmless short micro-burst (k_min) + 25% heavy wave (k_max * amp). */
+                    if (rng_u01(&rng) < 0.25) {
+                        raw_k = (double)env_k_min + (double)(env_k_max - env_k_min) * (0.45 + 0.55 * amp) * jitter;
+                    } else {
+                        raw_k = (double)env_k_min * jitter;
+                    }
+                } else {
+                    raw_k = (double)(env_bg_k > 4 ? env_bg_k : 4) + (env_peak_k - 4.0) * amp * jitter;
+                }
                 k_to_send = (int)llround(raw_k);
                 if (k_to_send < 1) k_to_send = 1;
                 if (k_to_send > alloc_k) k_to_send = alloc_k;
@@ -587,7 +607,8 @@ int main(int argc, char **argv)
             }
 
             if (k_to_send > 0) {
-                if (send_k_packets(fd, msgs, k_to_send, &total_pkts) < 0) {
+                int cur_fd = fds[total_bursts % (uint64_t)rss_flows];
+                if (send_k_packets(cur_fd, msgs, k_to_send, &total_pkts) < 0) {
                     perror("FATAL: sendmmsg(envelope)");
                     break;
                 }
@@ -662,6 +683,8 @@ int main(int argc, char **argv)
     free(msgs);
     free(iovs);
     free(payload);
-    close(fd);
+    for (int f = 0; f < rss_flows; ++f) {
+        close(fds[f]);
+    }
     return 0;
 }

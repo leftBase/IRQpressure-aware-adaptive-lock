@@ -31,13 +31,14 @@
 namespace exp_ctrl {
 
 static constexpr int kNumMonitoredCpus = 4;  // CPU 0..3 (L0..L3)
+static constexpr size_t kAgeBins = 4;       // Gate 4 irqware_p elapsed-age buckets
 
 // SPEC v4 §6 Variant A: fixed 8-point discrete grid (in nanoseconds).
 static constexpr size_t kDiscreteGridLen = 8;
 static constexpr uint64_t kDiscreteGridNs[kDiscreteGridLen] = {
     0ULL, 2000ULL, 5000ULL, 10000ULL, 20000ULL, 40000ULL, 80000ULL, 200000ULL};
 
-// Lock-free SWMR Double Buffer payload (SPEC v4 §6).
+// Lock-free SWMR Double Buffer payload (SPEC v4 §6 + Gate 4 irqware_p).
 struct alignas(64) PolicyTable {
     // Variant A: irqware_d
     uint64_t budget_normal_disc[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
@@ -46,6 +47,12 @@ struct alignas(64) PolicyTable {
     uint64_t tau_base_cont[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
     uint64_t expected_irq_ns[kNumMonitoredCpus] = {0ULL, 0ULL, 0ULL, 0ULL};
     uint64_t cpark_ns = 18000ULL;
+    // Variant P (Gate 4): irqware_p — dimensionless IRQ Pressure P(t) + 4-bin age table
+    uint64_t tau_normal_p[kNumMonitoredCpus] = {20000ULL, 20000ULL, 20000ULL, 20000ULL};
+    uint64_t budget_in_irq_fast_p[kNumMonitoredCpus] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    uint64_t age_budget_p[kNumMonitoredCpus][kAgeBins] = {};
+    double pressure_P[kNumMonitoredCpus] = {0.0, 0.0, 0.0, 0.0};
+    double severity_S[kNumMonitoredCpus] = {0.0, 0.0, 0.0, 0.0};
 };
 
 class PolicyDoubleBuffer {
@@ -59,6 +66,13 @@ public:
                 tables_[b].budget_in_irq_disc[c] = default_tau_ns;
                 tables_[b].tau_base_cont[c] = default_tau_ns;
                 tables_[b].expected_irq_ns[c] = 0ULL;
+                tables_[b].tau_normal_p[c] = default_tau_ns;
+                tables_[b].budget_in_irq_fast_p[c] = UINT64_MAX;
+                for (size_t k = 0; k < kAgeBins; ++k) {
+                    tables_[b].age_budget_p[c][k] = default_tau_ns;
+                }
+                tables_[b].pressure_P[c] = 0.0;
+                tables_[b].severity_S[c] = 0.0;
             }
             tables_[b].cpark_ns = cpark_ns;
         }
@@ -226,7 +240,103 @@ inline uint64_t get_continuous_spin_budget(int32_t owner_cpu,
     return budget;
 }
 
-// CSV 4 row structure (SPEC v4 §8).
+// Gate 4 (irqware_p): Build 4-bin elapsed-age spin budgets from recent 64 SoftIRQ durations.
+// For each age threshold e_b in {0, 0.25*C, 0.5*C, 1.0*C}, computes the mean remaining duration
+// among recent IRQs that lasted longer than e_b. If remaining + tau_norm/2 >= C_park -> park (0).
+inline void compute_pressure_age_bins(const uint32_t* durs_us,
+                                      size_t n_durs,
+                                      uint64_t tau_norm_ns,
+                                      uint64_t cpark_ns,
+                                      double fallback_deff_us,
+                                      uint64_t out_bins[kAgeBins]) {
+    if (tau_norm_ns == 0ULL) {
+        for (size_t b = 0; b < kAgeBins; ++b) {
+            out_bins[b] = 0ULL;
+        }
+        return;
+    }
+    const double cpark_us = static_cast<double>(cpark_ns) / 1000.0;
+    const double half_cs_us = static_cast<double>(tau_norm_ns) / 2000.0;
+    const double thresholds_us[kAgeBins] = {0.0, 0.25 * cpark_us, 0.50 * cpark_us, cpark_us};
+
+    for (size_t b = 0; b < kAgeBins; ++b) {
+        const double e_us = thresholds_us[b];
+        double rem_sum = 0.0;
+        size_t surv_cnt = 0;
+        for (size_t i = 0; i < n_durs; ++i) {
+            const double d = static_cast<double>(durs_us[i]);
+            if (d > e_us) {
+                rem_sum += (d - e_us);
+                ++surv_cnt;
+            }
+        }
+        double rem_us = 0.0;
+        if (surv_cnt > 0) {
+            rem_us = rem_sum / static_cast<double>(surv_cnt);
+        } else if (b == kAgeBins - 1) {
+            // Already outlasted >= C_park with no short precedent -> park conservatively.
+            rem_us = cpark_us;
+        } else {
+            rem_us = (fallback_deff_us > e_us) ? (fallback_deff_us - e_us) : (0.5 * fallback_deff_us);
+        }
+
+        if (rem_us >= cpark_us || (rem_us + half_cs_us) >= cpark_us) {
+            out_bins[b] = 0ULL;
+        } else {
+            const uint64_t rem_ns = static_cast<uint64_t>(rem_us * 1000.0);
+            out_bins[b] = (rem_ns > tau_norm_ns) ? rem_ns : tau_norm_ns;
+        }
+    }
+}
+
+// Data Plane Variant P (Gate 4 — irqware_p):
+//   - No IRQ:             ~0.5 ns (proactive pressure-attenuated budget, zero clock_gettime)
+//   - High P / High S:    ~0.6 ns (immediate park, zero clock_gettime!)
+//   - Mixed Envelope:     ~18 ns  (1 vDSO clock_gettime + 4-bin age table lookup, zero divisions)
+inline uint64_t get_pressure_spin_budget(int32_t owner_cpu,
+                                         const PolicyDoubleBuffer& policy,
+                                         const volatile struct irq_cpu_stats* irq_map) {
+    const PolicyTable& tbl = policy.load_active();
+    if (owner_cpu < 0 || owner_cpu >= kNumMonitoredCpus) {
+        return tbl.tau_normal_p[0];
+    }
+    const uint64_t base = tbl.tau_normal_p[owner_cpu];
+    if (base == 0ULL) {
+        return 0ULL;
+    }
+    if (irq_map == nullptr) {
+        return base;
+    }
+    const uint32_t mask1 = __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE);
+    if (mask1 == 0u) {
+        return base;
+    }
+    const uint64_t fast = tbl.budget_in_irq_fast_p[owner_cpu];
+    if (fast != UINT64_MAX) {
+        return fast;
+    }
+    const uint64_t start = (mask1 & IRQ_MASK_SOFTIRQ)
+                               ? irq_map[owner_cpu].softirq_start_ns
+                               : irq_map[owner_cpu].hardirq_start_ns;
+    const uint32_t mask2 = __atomic_load_n(&irq_map[owner_cpu].in_irq_mask, __ATOMIC_ACQUIRE);
+    if ((mask2 & mask1) == 0u) {
+        return base;
+    }
+    const uint64_t now = exp_util::now_mono_ns();
+    uint64_t elapsed = (start > 0ULL && now > start) ? (now - start) : 0ULL;
+    constexpr uint64_t kMaxSaneElapsedNs = 5000000ULL;
+    if (elapsed > kMaxSaneElapsedNs) {
+        elapsed = 0ULL;
+    }
+    const uint64_t q = tbl.cpark_ns >> 2;
+    const size_t bin = (elapsed < q) ? 0u
+                       : (elapsed < (q << 1)) ? 1u
+                       : (elapsed < tbl.cpark_ns) ? 2u
+                                                  : 3u;
+    return tbl.age_budget_p[owner_cpu][bin];
+}
+
+// CSV 4 row structure (SPEC v4 §8 + Gate 4 pressure telemetry).
 struct CtrlTraceRow {
     uint64_t time_ms;
     double cpu0_irq_pressure;
@@ -236,12 +346,15 @@ struct CtrlTraceRow {
     double in_irq_budget_or_exp_us;
     int burst_regime;
     uint64_t ctrl_compute_ns;
+    double pressure_P;
+    double severity_S;
 };
 
 enum class PolicyMode {
     kNone,
     kDiscrete,
     kContinuous,
+    kPressure,
 };
 
 // Control Plane updater executed every 10 ms on CPU 4 (zero runtime heap allocation).
@@ -252,13 +365,19 @@ public:
                  const exp_util::SampleRing* rings,
                  uint64_t cpark_ns,
                  PolicyMode mode,
-                 size_t max_trace_rows)
+                 size_t max_trace_rows,
+                 const volatile struct irq_dur_ring* dur_rings = nullptr,
+                 double pressure_kappa = 2.0,
+                 double pressure_pcrit = 0.25)
         : policy_(policy),
           irq_map_(irq_map),
+          dur_rings_(dur_rings),
           rings_(rings),
           cpark_ns_(cpark_ns),
           cpark_us_(static_cast<double>(cpark_ns) / 1000.0),
-          mode_(mode) {
+          mode_(mode),
+          pressure_kappa_(pressure_kappa),
+          pressure_pcrit_(pressure_pcrit) {
         trace_.reserve(max_trace_rows);
         reset_prev_snapshots();
     }
@@ -272,7 +391,24 @@ public:
             }
             ewma_rms_D_us_[c] = 0.0;
             ewma_mean_D_us_[c] = 0.0;
+            pressure_P_[c] = 0.0;
+            severity_S_[c] = 0.0;
         }
+    }
+
+    // Snapshot up to 64 recent individual SoftIRQ durations (us) from eBPF irq_dur_ring_map.
+    size_t copy_dur_ring(int cpu, uint32_t out_buf[IRQ_DUR_RING_SIZE]) const {
+        if (dur_rings_ == nullptr) {
+            return 0;
+        }
+        const uint64_t widx = __atomic_load_n(&dur_rings_[cpu].write_idx, __ATOMIC_ACQUIRE);
+        const size_t cnt =
+            static_cast<size_t>(std::min<uint64_t>(widx, static_cast<uint64_t>(IRQ_DUR_RING_SIZE)));
+        const uint64_t start = widx - cnt;
+        for (size_t i = 0; i < cnt; ++i) {
+            out_buf[i] = dur_rings_[cpu].dur_us[static_cast<size_t>(start + i) & IRQ_DUR_RING_MASK];
+        }
+        return cnt;
     }
 
     // Read up to 128 recent wall_hold_ns samples from rings[c] into scratch_ (lock-free SPSC).
@@ -387,6 +523,73 @@ public:
                 next_tbl.expected_irq_ns[c] = static_cast<uint64_t>(exp_us * 1000.0);
                 next_tbl.budget_normal_disc[c] = tau_cont;
                 next_tbl.budget_in_irq_disc[c] = burst_regime ? 0ULL : tau_cont;
+            } else if (mode_ == PolicyMode::kPressure) {
+                const uint64_t tau_cont = compute_exact_continuous_tau_ns(scratch_, M, cpark_ns_);
+
+                // Gate 4: Dimensionless IRQ Pressure P(t) = EWMA(rho * S), where
+                //   D_eff = E[D^2] / E[D] = sum(D^2) / sum(D) (size-biased duration),
+                //   S     = D_eff / C_park                     (dimensionless severity),
+                //   Pi    = rho * S = (lambda * E[D^2]) / C_park.
+                double d_eff_us = 0.0;
+                if (d_soft_ns > 0) {
+                    const double tot_soft_us = static_cast<double>(d_soft_ns) / 1000.0;
+                    d_eff_us = static_cast<double>(d_sq_us) / tot_soft_us;
+                    if (d_eff_us < mean_D_us) {
+                        d_eff_us = mean_D_us;  // guard against 0.1us integer truncation on tiny IRQs
+                    }
+                } else if (d_hard_cnt > 0) {
+                    d_eff_us = static_cast<double>(d_hard_ns) / 1000.0 / static_cast<double>(d_hard_cnt);
+                }
+
+                const double S_inst = (cpark_us_ > 0.0) ? (d_eff_us / cpark_us_) : 0.0;
+                const double Pi_inst = irq_pressure * S_inst;
+
+                // Asymmetric Attack/Release Envelope Follower (fast attack 0.70, smooth release 0.35).
+                constexpr double kAlphaUp = 0.70;
+                constexpr double kAlphaDown = 0.35;
+                const double a_p = (Pi_inst >= pressure_P_[c]) ? kAlphaUp : kAlphaDown;
+                pressure_P_[c] = a_p * Pi_inst + (1.0 - a_p) * pressure_P_[c];
+                if (pressure_P_[c] < 0.005) {
+                    pressure_P_[c] = 0.0;
+                }
+                const double a_s = (S_inst >= severity_S_[c]) ? kAlphaUp : kAlphaDown;
+                severity_S_[c] = a_s * S_inst + (1.0 - a_s) * severity_S_[c];
+                if (severity_S_[c] < 0.02) {
+                    severity_S_[c] = 0.0;
+                }
+
+                // 1) Proactive pressure-attenuated normal budget (P=0 -> exact tau_cont; tau_cont=0 -> 0).
+                const uint64_t tau_norm =
+                    (tau_cont == 0ULL)
+                        ? 0ULL
+                        : static_cast<uint64_t>(
+                              static_cast<double>(tau_cont) / (1.0 + pressure_kappa_ * pressure_P_[c]));
+
+                next_tbl.tau_normal_p[c] = tau_norm;
+                next_tbl.pressure_P[c] = pressure_P_[c];
+                next_tbl.severity_S[c] = severity_S_[c];
+
+                // 2) Reactive in-IRQ policy: high-P/high-S fast-park (0.6 ns, zero clock_gettime)
+                //    vs mixed-envelope 4-bin elapsed-age table from eBPF irq_dur_ring_map.
+                const double half_cs_ratio =
+                    (cpark_ns_ > 0ULL) ? (static_cast<double>(tau_norm) / (2.0 * static_cast<double>(cpark_ns_))) : 0.0;
+                const bool fast_park =
+                    (tau_norm == 0ULL) || (pressure_P_[c] >= pressure_pcrit_) ||
+                    ((severity_S_[c] + half_cs_ratio) >= 1.0);
+
+                if (fast_park) {
+                    next_tbl.budget_in_irq_fast_p[c] = 0ULL;
+                    for (size_t b = 0; b < kAgeBins; ++b) {
+                        next_tbl.age_budget_p[c][b] = 0ULL;
+                    }
+                } else {
+                    uint32_t dur_buf[IRQ_DUR_RING_SIZE];
+                    const size_t n_durs = copy_dur_ring(c, dur_buf);
+                    compute_pressure_age_bins(
+                        dur_buf, n_durs, tau_norm, cpark_ns_,
+                        severity_S_[c] * cpark_us_, next_tbl.age_budget_p[c]);
+                    next_tbl.budget_in_irq_fast_p[c] = UINT64_MAX;
+                }
             }
 
             if (c == 0) {
@@ -404,12 +607,21 @@ public:
             const PolicyTable& active = policy_.load_active();
             double tau_base_us = 0.0;
             double in_irq_or_exp_us = 0.0;
+            double p0 = 0.0;
+            double s0 = 0.0;
             if (mode_ == PolicyMode::kDiscrete) {
                 tau_base_us = static_cast<double>(active.budget_normal_disc[0]) / 1000.0;
                 in_irq_or_exp_us = static_cast<double>(active.budget_in_irq_disc[0]) / 1000.0;
             } else if (mode_ == PolicyMode::kContinuous) {
                 tau_base_us = static_cast<double>(active.tau_base_cont[0]) / 1000.0;
                 in_irq_or_exp_us = static_cast<double>(active.expected_irq_ns[0]) / 1000.0;
+            } else if (mode_ == PolicyMode::kPressure) {
+                tau_base_us = static_cast<double>(active.tau_normal_p[0]) / 1000.0;
+                in_irq_or_exp_us = (active.budget_in_irq_fast_p[0] != UINT64_MAX)
+                                       ? (static_cast<double>(active.budget_in_irq_fast_p[0]) / 1000.0)
+                                       : (static_cast<double>(active.age_budget_p[0][0]) / 1000.0);
+                p0 = active.pressure_P[0];
+                s0 = active.severity_S[0];
             }
             trace_.push_back(CtrlTraceRow{
                 elapsed_measure_ms,
@@ -419,7 +631,9 @@ public:
                 tau_base_us,
                 in_irq_or_exp_us,
                 c0_burst_regime,
-                compute_ns});
+                compute_ns,
+                p0,
+                s0});
         }
     }
 
@@ -456,14 +670,19 @@ public:
 private:
     PolicyDoubleBuffer& policy_;
     const volatile struct irq_cpu_stats* irq_map_;
+    const volatile struct irq_dur_ring* dur_rings_;
     const exp_util::SampleRing* rings_;
     uint64_t cpark_ns_;
     double cpark_us_;
     PolicyMode mode_;
+    double pressure_kappa_;
+    double pressure_pcrit_;
 
     irq_cpu_stats prev_stats_[kNumMonitoredCpus]{};
     double ewma_rms_D_us_[kNumMonitoredCpus]{};
     double ewma_mean_D_us_[kNumMonitoredCpus]{};
+    double pressure_P_[kNumMonitoredCpus]{};
+    double severity_S_[kNumMonitoredCpus]{};
     uint64_t scratch_[exp_util::SampleRing::kCapacity]{};
     std::vector<CtrlTraceRow> trace_;
 };
