@@ -21,6 +21,7 @@ import matplotlib
 matplotlib.use("Agg")  # Headless SSH-safe backend
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
+from matplotlib.gridspec import GridSpec
 import numpy as np
 import pandas as pd
 
@@ -1194,41 +1195,461 @@ def plot_fig10_adversarial(df: pd.DataFrame, pc_df: Optional[pd.DataFrame], fig_
     return True
 
 
+def find_in_dirs(in_dirs: List[Path], filename: str) -> Optional[Path]:
+    """Search input directories in reverse order (later dirs take priority)."""
+    for d in reversed(in_dirs):
+        p = d / filename
+        if p.exists():
+            return p
+    return None
+
+
+def plot_slide1_controlled(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> bool:
+    """Slide Fig 1: Controlled Environment (No Envelope Generator — Exp 2 fixed bursts + FIFO99)."""
+    sub = df[df["exp"] == 2].copy()
+    if sub.empty:
+        sub = df[(df["exp"] == 3) & (df["cs_us"] == main_cs)].copy()
+    if sub.empty:
+        print("[skip] fig1_controlled.png (no Exp 2 controlled rows)")
+        return False
+
+    pref_conds = ["none", "short", "boundary", "heavy", "fifo99"]
+    conds = [c for c in pref_conds if c in sub["cond"].unique()]
+    if not conds:
+        conds = ordered_conds(sub["cond"].dropna().unique().tolist())
+
+    locks = [l for l in CORE_LOCKS if l in sub["lock"].unique()]
+    if not locks:
+        locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
+    if not locks:
+        return False
+
+    cond_lbls = {
+        "none": "None\n(0% IRQ)",
+        "short": "Short\n(D<C_park)",
+        "boundary": "Boundary\n(D≈C_park)",
+        "heavy": "Heavy\n(D>C_park)",
+        "fifo99": "FIFO99\n(Mode A)",
+    }
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.8))
+    x = np.arange(len(conds))
+    w = 0.80 / max(1, len(locks))
+
+    panels = [
+        (axes[0], "total_lock_ops_s", 1e-3, "Lock Throughput (k ops/s)", "(a) Lock Throughput", False),
+        (axes[1], "avg_bg_cpu_pct", 1.0, "Avg BG Worker CPU (%)", "(b) BG Preservation & FlexGuard Blind-Spot", False),
+        (axes[2], "p99_wait_ns", 1e-3, "Lock Wait P99 (µs)", "(c) Lock Wait Tail Latency P99", True),
+    ]
+
+    for ax, col, scale, ylabel, title, logy in panels:
+        for li, lk in enumerate(locks):
+            meds, lo, hi = [], [], []
+            for cond in conds:
+                m, l_e, h_e = med_iqr(sub[(sub["cond"] == cond) & (sub["lock"] == lk)][col] * scale)
+                meds.append(m)
+                lo.append(l_e)
+                hi.append(h_e)
+            offset = (li - (len(locks) - 1) / 2.0) * w
+            ax.bar(
+                x + offset, meds, w, yerr=[lo, hi], capsize=2,
+                label=LOCK_LABELS.get(lk, lk), color=LOCK_COLORS.get(lk, "#555"),
+                edgecolor="white", linewidth=0.4,
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels([cond_lbls.get(c, c.capitalize()) for c in conds], fontsize=8.8)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        if logy:
+            ax.set_yscale("log")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.99),
+               ncol=len(locks), frameon=True, fontsize=9.0)
+    fig.suptitle(
+        f"Fig 1. Controlled Environment (No Generator, cs={main_cs}µs) — Mode B Inline SoftIRQ vs Mode A FIFO99",
+        y=1.06, fontsize=12.0, fontweight="bold",
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.92])
+    out = fig_dir / "fig1_controlled.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_slide2_envelope(df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path) -> bool:
+    """Slide Fig 2: Realistic Mock Environment (With Stochastic Envelope Generator — Exp 5)."""
+    sub = df[df["exp"] == 5].copy()
+    if sub.empty:
+        print("[skip] fig2_envelope.png (no Exp 5 envelope rows)")
+        return False
+
+    sc_order = [s for s in ("envmixed", "envbimodal", "envstorm", "envmicro") if s in sub["cond"].unique()]
+    if not sc_order:
+        sc_order = sorted(sub["cond"].dropna().unique().tolist())
+    sc_labels = {
+        "envmixed": "Mixed\n(50-450ms)",
+        "envbimodal": "Bimodal\n(75% Tiny+25% Heavy)",
+        "envstorm": "Storms\n(150-700ms)",
+        "envmicro": "Micro-Spikes\n(25-140ms)",
+    }
+
+    locks = [l for l in CORE_LOCKS if l in sub["lock"].unique()]
+    if not locks:
+        locks = [l for l in LOCK_ORDER if l in sub["lock"].unique()]
+    cs_exp5 = int(sub["cs_us"].mode().iloc[0])
+
+    fig = plt.figure(figsize=(13.8, 8.2))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.05, 1.15], hspace=0.34, wspace=0.22)
+    ax_top = fig.add_subplot(gs[0, :])
+    ax_bl = fig.add_subplot(gs[1, 0])
+    ax_br = fig.add_subplot(gs[1, 1])
+
+    # Top: Ground-truth random envelope K(t) + CPU 0 SoftIRQ Pressure (%)
+    trace_sc = "envbimodal" if "envbimodal" in sc_order else sc_order[0]
+    sc_sub = sub[(sub["cond"] == trace_sc) & (sub["rep"] == 1)]
+    if sc_sub.empty:
+        sc_sub = sub[sub["cond"] == trace_sc]
+
+    env_loaded = False
+    for lk in ("irqware_p", "irqware_c"):
+        rows = sc_sub[sc_sub["lock"] == lk]
+        if not rows.empty:
+            ep = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_env_trace.csv")
+            if ep is not None:
+                edf = pd.read_csv(ep)
+                ax_top.fill_between(edf["time_ms"], 0, edf["k_sent"], color="#fdae6b", alpha=0.45,
+                                    label="Envelope Generator Burst K(t) (pkts)")
+                ax_top.plot(edf["time_ms"], edf["k_sent"], color="#d94801", linewidth=1.2)
+                ax_top.set_ylabel("Envelope Burst K (pkts)", color="#d94801")
+                env_loaded = True
+                break
+
+    ax_top_r = ax_top.twinx() if env_loaded else ax_top
+    for lk in ("irqware_p", "irqware_c", "irqware_d"):
+        rows = sc_sub[sc_sub["lock"] == lk]
+        if rows.empty:
+            continue
+        cp = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_ctrl_trace.csv")
+        if cp is None:
+            continue
+        cdf = pd.read_csv(cp)
+        ax_top_r.plot(cdf["time_ms"], cdf["cpu0_irq_pressure"] * 100.0, color="#2c3e50",
+                      linewidth=1.4, alpha=0.90, label="CPU 0 SoftIRQ Pressure (%)")
+        ax_top_r.set_ylabel("CPU 0 SoftIRQ Pressure (%)", color="#2c3e50")
+        if env_loaded:
+            ax_top_r.grid(False)
+        break
+
+    ax_top.set_xlabel("Elapsed Measurement Time (ms)")
+    ax_top.set_title(f"(a) Seed-Matched Stochastic Envelope Waveform K(t) vs Kernel SoftIRQ ({trace_sc}, cs={cs_exp5}µs)")
+    h1, l1 = ax_top.get_legend_handles_labels()
+    h2, l2 = (ax_top_r.get_legend_handles_labels() if ax_top_r is not ax_top else ([], []))
+    if h1 or h2:
+        ax_top.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, fontsize=8.5)
+
+    # Bottom: Lock Throughput & BG Preservation across all Exp 5 scenarios
+    x = np.arange(len(sc_order))
+    w = 0.80 / max(1, len(locks))
+    for ax, col, scale, ylabel, title in (
+        (ax_bl, "total_lock_ops_s", 1e-3, "Lock Throughput (k ops/s)", "(b) Lock Throughput Under Random Envelopes"),
+        (ax_br, "avg_bg_cpu_pct", 1.0, "Avg BG Worker CPU (%)", "(c) BG Preservation (TTAS / FlexGuard = 0%)"),
+    ):
+        for li, lk in enumerate(locks):
+            meds, lo, hi = [], [], []
+            for sc in sc_order:
+                m, l_e, h_e = med_iqr(sub[(sub["cond"] == sc) & (sub["lock"] == lk)][col] * scale)
+                meds.append(m)
+                lo.append(l_e)
+                hi.append(h_e)
+            offset = (li - (len(locks) - 1) / 2.0) * w
+            ax.bar(
+                x + offset, meds, w, yerr=[lo, hi], capsize=2,
+                label=LOCK_LABELS.get(lk, lk), color=LOCK_COLORS.get(lk, "#555"),
+                edgecolor="white", linewidth=0.4,
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels([sc_labels.get(s, s) for s in sc_order], fontsize=8.8)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+
+    ax_bl.legend(ncol=3, frameon=True, loc="lower left", fontsize=8.2)
+    fig.suptitle(
+        f"Fig 2. Realistic Mock Environment (Stochastic Envelope Generator, cs={cs_exp5}µs)",
+        y=0.99, fontsize=12.0, fontweight="bold",
+    )
+    out = fig_dir / "fig2_envelope.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_slide3_controlled_vs_envelope_pareto(df: pd.DataFrame, fig_dir: Path, main_cs: int) -> bool:
+    """Slide Fig 3: Side-by-Side Pareto Space — Controlled (No Generator) vs Realistic Envelope (With Generator)."""
+    ctrl_sub = df[df["exp"].isin([2, 3]) & (~df["cond"].isin(["none", "fifo99"]))].copy()
+    if not ctrl_sub.empty and (ctrl_sub["cs_us"] == main_cs).any():
+        ctrl_sub = ctrl_sub[ctrl_sub["cs_us"] == main_cs].copy()
+    env_sub = df[df["exp"] == 5].copy()
+
+    if ctrl_sub.empty and env_sub.empty:
+        print("[skip] fig3_controlled_vs_envelope_pareto.png (no Exp 2/3 or Exp 5 rows)")
+        return False
+
+    def draw_pareto(ax, sub_df: pd.DataFrame, title: str) -> None:
+        if sub_df.empty:
+            ax.text(0.5, 0.5, "No data in input dir", ha="center", va="center", transform=ax.transAxes)
+            ax.set_title(title)
+            return
+        agg = sub_df.groupby(["cond", "lock"])[["total_lock_ops_s", "avg_bg_cpu_pct"]].median().reset_index()
+        max_l = agg.groupby("cond")["total_lock_ops_s"].transform("max")
+        agg["rel_lock_pct"] = 100.0 * agg["total_lock_ops_s"] / np.maximum(max_l, 1e-6)
+
+        locks = [l for l in CORE_LOCKS if l in agg["lock"].unique()]
+        if not locks:
+            locks = [l for l in LOCK_ORDER if l in agg["lock"].unique()]
+
+        for lk in locks:
+            pts = agg[agg["lock"] == lk]
+            if pts.empty:
+                continue
+            is_ours = lk.startswith("irqware")
+            sz = 130 if lk == "irqware_p" else (105 if is_ours else 65)
+            ax.scatter(
+                pts["rel_lock_pct"], pts["avg_bg_cpu_pct"], s=sz,
+                color=LOCK_COLORS[lk], marker=LOCK_MARKERS[lk],
+                edgecolors="black" if is_ours else "white",
+                linewidths=0.8 if is_ours else 0.5, alpha=0.90,
+                label=LOCK_LABELS[lk], zorder=4 if is_ours else 3,
+            )
+
+        mask = pareto_mask_max_max(agg["rel_lock_pct"].to_numpy(), agg["avg_bg_cpu_pct"].to_numpy())
+        front = agg[mask].sort_values("rel_lock_pct")
+        if len(front) >= 2:
+            ax.plot(front["rel_lock_pct"], front["avg_bg_cpu_pct"],
+                    color="#111111", linestyle="--", linewidth=1.7, label="Pareto Frontier", zorder=2)
+
+        ax.set_xlabel("Relative Lock Throughput (% of Regime Max)")
+        ax.set_ylabel("Avg BG Worker CPU Preservation (%)")
+        ax.set_xlim(35, 105)
+        ax.set_ylim(-2.5, max(55.0, float(agg["avg_bg_cpu_pct"].max()) + 6.0))
+        ax.set_title(title)
+        ax.legend(ncol=2, frameon=True, loc="upper right", fontsize=8.2)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.4, 5.2))
+    draw_pareto(axes[0], ctrl_sub, f"(a) Controlled Env — No Generator (Exp 2, cs={main_cs}µs)")
+    draw_pareto(axes[1], env_sub, "(b) Realistic Mock Env — Random Envelope (Exp 5)")
+
+    fig.suptitle(
+        "Fig 3. Controlled vs Realistic Envelope — Unified Pareto Space (Upper-Right = Ideal)",
+        y=1.02, fontsize=12.0, fontweight="bold",
+    )
+    fig.tight_layout()
+    out = fig_dir / "fig3_controlled_vs_envelope_pareto.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
+def plot_slide4_overhead_and_adaptation(
+    df: pd.DataFrame, in_dirs: List[Path], fig_dir: Path, meta: Dict
+) -> bool:
+    """Slide Fig 4: Data/Control Plane Overhead (ns/µs) + Online Dynamic Adaptation (Exp 4 or Exp 5)."""
+    ovh_path = find_in_dirs(in_dirs, "overhead.csv")
+
+    # Prefer Exp 4 dynamic step trace; fallback to Exp 5
+    trace_exp = None
+    trace_cond = None
+    sub4 = df[df["exp"] == 4].copy()
+    if not sub4.empty:
+        trace_exp, trace_cond = 4, "step"
+        t_sub = sub4
+    else:
+        sub5 = df[df["exp"] == 5].copy()
+        if not sub5.empty:
+            trace_exp = 5
+            trace_cond = "envbimodal" if "envbimodal" in sub5["cond"].unique() else str(sub5["cond"].iloc[0])
+            t_sub = sub5[sub5["cond"] == trace_cond]
+        else:
+            t_sub = pd.DataFrame()
+
+    if ovh_path is None and t_sub.empty:
+        print("[skip] fig4_overhead_and_adaptation.png (no overhead.csv or Exp 4/5 trace)")
+        return False
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.6, 4.9))
+
+    # Left (a): Data Plane Lookup Overhead (ns) + Control Plane / C_park box
+    ax = axes[0]
+    if ovh_path is not None:
+        odf = pd.read_csv(ovh_path)
+        has_p = "irqware_p" in odf.columns
+        dp = odf[odf["unit"] == "ns"].copy()
+        cp = odf[odf["unit"] == "us"].copy()
+        if not dp.empty:
+            x = np.arange(len(dp))
+            variants = [("irqware_d", "IRQware-D"), ("irqware_c", "IRQware-C")]
+            if has_p:
+                variants.append(("irqware_p", "IRQware-P"))
+            w = 0.74 / len(variants)
+            lbl_map = {
+                "dataplane_no_irq": "No IRQ\n(0% load)",
+                "dataplane_in_irq": "In IRQ\n(High-P Fast)",
+                "dataplane_in_irq_mixed": "In IRQ\n(Mixed 4-Bin)",
+            }
+            for vi, (col_name, lbl) in enumerate(variants):
+                offset = (vi - (len(variants) - 1) / 2.0) * w
+                bars = ax.bar(x + offset, dp[col_name], w, label=lbl, color=LOCK_COLORS[col_name])
+                for bar in bars:
+                    h = bar.get_height()
+                    ax.annotate(f"{h:.2f}", (bar.get_x() + bar.get_width() / 2, h),
+                                ha="center", va="bottom", fontsize=7.8, xytext=(0, 2), textcoords="offset points")
+            ax.set_xticks(x)
+            ax.set_xticklabels([lbl_map.get(m, m) for m in dp["metric"]], fontsize=8.8)
+            ax.set_ylabel("Data Plane Lookup Latency (ns)")
+            ax.set_ylim(0, float(dp[[v[0] for v in variants]].max().max()) * 1.28)
+            ax.set_title("(a) Ultra-Low Data/Control Plane Overhead")
+            ax.legend(frameon=True, loc="upper left", fontsize=8.2)
+
+        info_lines = [f"C_park ≈ {float(meta.get('cpark_used_us', 18.0)):.0f} µs"]
+        if not cp.empty:
+            r0 = cp.iloc[0]
+            info_lines.append(f"Ctrl (10ms): D={float(r0['irqware_d']):.2f}µs, C={float(r0['irqware_c']):.2f}µs")
+            if has_p:
+                info_lines.append(f"  P={float(r0['irqware_p']):.2f}µs (<0.004% CPU)")
+        ax.text(0.97, 0.95, "\n".join(info_lines), transform=ax.transAxes, ha="right", va="top",
+                fontsize=8.2, bbox=dict(boxstyle="round,pad=0.35", facecolor="#f4f6f8", edgecolor="#888"))
+    else:
+        ax.text(0.5, 0.5, "overhead.csv not found", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("(a) Data/Control Plane Overhead")
+
+    # Right (b): Online Dynamic Adaptation (D vs C vs P budget & P(t))
+    ax = axes[1]
+    if not t_sub.empty:
+        plotted = False
+        ax_r = ax.twinx()
+        p_plotted = False
+        max_time_ms = 0.0
+        for lk, ls, lw in (("irqware_d", "--", 1.3), ("irqware_c", ":", 1.6), ("irqware_p", "-", 2.1)):
+            rows = t_sub[t_sub["lock"] == lk]
+            if rows.empty:
+                continue
+            cp = find_in_dirs(in_dirs, f"{rows.iloc[0]['tag']}_ctrl_trace.csv")
+            if cp is None:
+                continue
+            cdf = pd.read_csv(cp)
+            if not cdf.empty:
+                max_time_ms = max(max_time_ms, float(cdf["time_ms"].max()))
+            ax.plot(cdf["time_ms"], cdf["tau_base_us"], color=LOCK_COLORS[lk], linestyle=ls,
+                    linewidth=lw, label=f"{LOCK_LABELS[lk]} budget (µs)")
+            plotted = True
+            if lk == "irqware_p" and "pressure_P" in cdf.columns:
+                ax_r.plot(cdf["time_ms"], cdf["pressure_P"], color="#2c3e50", alpha=0.55,
+                          linewidth=1.3, label="Pressure P(t) (right)")
+                ax_r.set_ylabel("Dimensionless Pressure P(t)", color="#2c3e50")
+                ax_r.grid(False)
+                p_plotted = True
+        if trace_exp == 4 and max_time_ms > 3000.0:
+            ax.axvspan(3000, min(6000, max_time_ms), color="#fce8e6", alpha=0.55, label="Heavy Burst ON")
+            if max_time_ms > 9000.0:
+                ax.axvspan(9000, min(12000, max_time_ms), color="#fce8e6", alpha=0.55)
+        if not p_plotted:
+            ax_r.set_visible(False)
+        ax.set_xlabel("Elapsed Measurement Time (ms)")
+        ax.set_ylabel("Normal Spin Budget (µs)")
+        ax.set_title(f"(b) Online Budget Adaptation (Exp {trace_exp} {trace_cond})")
+        if plotted:
+            h1, l1 = ax.get_legend_handles_labels()
+            h2, l2 = (ax_r.get_legend_handles_labels() if p_plotted else ([], []))
+            ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, fontsize=7.8)
+    else:
+        ax.text(0.5, 0.5, "No Exp 4/5 trace found", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("(b) Online Dynamic Adaptation")
+
+    fig.suptitle(
+        "Fig 4. System Overhead (ns / µs) & Real-Time Online Adaptation (IRQware-D → C → P)",
+        y=1.02, fontsize=12.0, fontweight="bold",
+    )
+    fig.tight_layout()
+    out = fig_dir / "fig4_overhead_and_adaptation.png"
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[ok] {out}")
+    return True
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate Gate 3 publication figures (fig0..fig6 + Pareto)")
-    parser.add_argument("--in_dir", type=str, default="results/try02")
-    parser.add_argument("--fig_dir", type=str, default="figures")
+    parser = argparse.ArgumentParser(
+        description="Generate presentation figures (default: 4 compact slides figures; --mode full for all 11)"
+    )
+    parser.add_argument(
+        "--in_dir", nargs="+", default=["results/try04"],
+        help="One or more sweep result directories (e.g. --in_dir results/try04 or results/try02 results/try03)",
+    )
+    parser.add_argument("--fig_dir", type=str, default="figures_slides")
+    parser.add_argument(
+        "--mode", choices=["slides", "full"], default="slides",
+        help="slides: 4 compact figures (Controlled + Envelope + Pareto + Overhead); full: all legacy fig0..fig10 + CSVs",
+    )
     args = parser.parse_args()
 
-    in_dir = Path(args.in_dir)
+    in_dirs = [Path(d) for d in args.in_dir]
     fig_dir = Path(args.fig_dir)
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     style_axes()
 
-    meta_path = in_dir / "sweep_config.json"
-    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    meta: Dict = {}
+    for d in in_dirs:
+        mp = d / "sweep_config.json"
+        if mp.exists():
+            meta.update(json.loads(mp.read_text()))
 
-    generated = 0
-    if plot_fig0_overhead(in_dir, fig_dir, meta):
-        generated += 1
+    dfs = []
+    for d in in_dirs:
+        sp = d / "summary.csv"
+        if sp.exists():
+            dfs.append(pd.read_csv(sp))
 
-    summary_path = in_dir / "summary.csv"
-    if not summary_path.exists():
-        print(f"[warn] {summary_path} not found; skipping fig1..fig6.")
+    if not dfs:
+        print(f"[warn] No summary.csv found in {[str(d) for d in in_dirs]}.")
         return 0
 
-    df = pd.read_csv(summary_path)
+    df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["tag"], keep="last")
     parsed = df["tag"].apply(parse_tag)
     df["exp"] = [p[0] for p in parsed]
     df["cond"] = [p[1] for p in parsed]
     df["rep"] = [p[3] for p in parsed]
 
     main_cs = detect_main_cs(df, meta)
-    print(f"[plot] Detected main_cs_us={main_cs}, cs_values={sorted(int(v) for v in df['cs_us'].dropna().unique())}")
+    print(f"[plot] mode={args.mode} in_dir={[str(d) for d in in_dirs]} main_cs_us={main_cs}")
 
-    pc_path = in_dir / "per_core.csv"
-    pc_df = pd.read_csv(pc_path) if pc_path.exists() else None
+    generated = 0
+    if args.mode == "slides":
+        if plot_slide1_controlled(df, fig_dir, main_cs):
+            generated += 1
+        if plot_slide2_envelope(df, in_dirs, fig_dir):
+            generated += 1
+        if plot_slide3_controlled_vs_envelope_pareto(df, fig_dir, main_cs):
+            generated += 1
+        if plot_slide4_overhead_and_adaptation(df, in_dirs, fig_dir, meta):
+            generated += 1
+        print(f"\n[plot] Generated {generated} compact slide figure(s) in {fig_dir}/")
+        return 0
+
+    # Full legacy mode (all fig0..fig10 + CSVs, using the last in_dir for single-dir helpers)
+    primary_dir = in_dirs[-1]
+    if plot_fig0_overhead(primary_dir, fig_dir, meta):
+        generated += 1
+
+    pc_dfs = []
+    for d in in_dirs:
+        pp = d / "per_core.csv"
+        if pp.exists():
+            pc_dfs.append(pd.read_csv(pp))
+    pc_df = pd.concat(pc_dfs, ignore_index=True) if pc_dfs else None
 
     valid = df.dropna(subset=["exp", "cond"])
     if not valid.empty:
@@ -1238,23 +1659,23 @@ def main() -> int:
         agg.to_csv(fig_dir / "summary_medians.csv", index=False)
         print(f"[ok] {fig_dir / 'summary_medians.csv'}")
 
-    if plot_fig1_mgf(df, in_dir, fig_dir):
+    if plot_fig1_mgf(df, primary_dir, fig_dir):
         generated += 1
     if plot_fig2_main_7locks(df, fig_dir, main_cs):
         generated += 1
     if plot_fig3_heatmap(df, fig_dir, meta):
         generated += 1
-    if plot_fig4_dynamic_step(df, in_dir, fig_dir, meta):
+    if plot_fig4_dynamic_step(df, primary_dir, fig_dir, meta):
         generated += 1
     if plot_fig5_ablation(df, pc_df, fig_dir, main_cs):
         generated += 1
     if plot_fig6_pareto_frontier(df, fig_dir, main_cs):
         generated += 1
-    if plot_fig7_envelope_timeseries(df, in_dir, fig_dir, meta):
+    if plot_fig7_envelope_timeseries(df, primary_dir, fig_dir, meta):
         generated += 1
     if plot_fig8_envelope_7locks(df, fig_dir):
         generated += 1
-    if plot_fig9_irqware_p_dynamics(df, in_dir, fig_dir, meta):
+    if plot_fig9_irqware_p_dynamics(df, primary_dir, fig_dir, meta):
         generated += 1
     if plot_fig10_adversarial(df, pc_df, fig_dir):
         generated += 1
